@@ -3,6 +3,8 @@
 const { chromium, webkit, devices } = require("playwright");
 const http = require("http"), fs = require("fs"), path = require("path"), assert = require("assert");
 
+const { AsyncLocalStorage } = require("async_hooks");
+const running = new AsyncLocalStorage();
 const engine = process.argv[2] || "chromium";
 const shots = process.argv[3];
 const root = path.join(__dirname, "..", "web");
@@ -26,7 +28,9 @@ async function open(stored = {}, options = {}) {
   if (engine === "chromium") await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: base });
   await context.route(/^https:\/\/(claude\.ai|meet\.|calendar\.google|t\.me|ig\.me|m\.me)/, (r) => r.fulfill({ status: 200, contentType: "text/html", body: "ok" }));
   const page = await context.newPage();
+  page.setDefaultTimeout(10000);
   page.problems = [];
+  running.getStore().page = page;
   page.on("pageerror", (e) => page.problems.push(e.message));
   page.on("console", (m) => { if (m.type() === "error" && !/Failed to load resource/.test(m.text())) page.problems.push(m.text()); });
   page.on("dialog", (d) => d.accept());
@@ -329,13 +333,18 @@ test("Alle Bereiche passen auf kleine und große iPhones", async () => {
   const queue = [...tests];
   const worker = async () => {
     for (let next; (next = queue.shift());) {
-      const [name, fn] = next;
+      const [name, fn] = next, current = {};
       try {
-        const page = await fn();
+        const page = await running.run(current, fn);
         assert.deepEqual(page.problems, [], "Fehler in der Konsole");
         await page.context().close();
         console.log("ok      " + name);
-      } catch (error) { failed++; console.log("FEHLER  " + name + "\n" + String(error.stack || error).split("\n").slice(0, 24).join("\n")); }
+      } catch (error) {
+        failed++;
+        console.log("FEHLER  " + name + "\n" + String(error.stack || error).split("\n").slice(0, 24).join("\n"));
+        console.log("Hinweis in OS:", await toastText(current.page).catch(() => ""), "Konsole:", current.page?.problems);
+        if (shots) await current.page?.screenshot({ path: path.join(shots, `fehler-${failed}.png`) }).catch(() => {});
+      }
     }
   };
   await Promise.all(Array.from({ length: 4 }, worker));

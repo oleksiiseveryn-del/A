@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: iphone
+  cancel-in-progress: true
+
 jobs:
   iphone:
     runs-on: macos-15

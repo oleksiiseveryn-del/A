@@ -85,9 +85,16 @@ const files = {
   },
   async put(key, blob) {
     const db = await this.open();
-    // Memory is only the fallback when IndexedDB is unavailable (e.g. private mode).
-    if (!db) { this.mem.set(key, blob); return; }
-    try { db.transaction("files", "readwrite").objectStore("files").put(blob, key); } catch { /* quota */ }
+    const stored = db && await new Promise((resolve) => {
+      try {
+        const tx = db.transaction("files", "readwrite");
+        tx.objectStore("files").put(blob, key);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = tx.onabort = () => resolve(false);
+      } catch { resolve(false); }
+    });
+    // Private mode or full storage: keep the file at least until OS is closed.
+    if (!stored) this.mem.set(key, blob);
   },
 };
 
