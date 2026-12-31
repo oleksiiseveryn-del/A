@@ -8,7 +8,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 let session;
 
 async function wd(method, route, body) {
-  const res = await fetch(DRIVER + (session ? `/session/${session}` : "") + route, { method, body: body && JSON.stringify(body), headers: { "Content-Type": "application/json" } });
+  const res = await fetch(DRIVER + (session ? `/session/${session}` : "") + route, { method, body: body && JSON.stringify(body), headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(session ? 20000 : 90000) });
   const { value } = await res.json();
   if (value?.error) throw new Error(`${route}: ${value.error} ${value.message}`);
   return value;
@@ -20,12 +20,15 @@ const find = async (css) => {
     catch (error) { if (i === 8) throw new Error(`${css} fehlt. ${await js("return JSON.stringify(window.trace)")}`); await wait(400); }
   }
 };
-// Slowly, like a person: safaridriver mixes up touches that follow each other quickly.
-const tap = async (css) => { const el = await find(css); await wait(400); await wd("POST", `/element/${el}/click`, {}); await wait(1600); };
+// Touches sent by safaridriver sometimes hang or overlap, so the way through the app uses clicks from the page.
+const tap = async (css) => { const el = await find(css); await js("arguments[0].click()", { "element-6066-11e4-a52e-4f735466cecf": el }); await wait(500); };
+const touch = async (css) => { await wd("POST", `/element/${await find(css)}/click`, {}); await wait(500); };
 const type = async (css, text) => { await wd("POST", `/element/${await find(css)}/value`, { text }); await wait(300); };
 const shot = (name) => { execFileSync("xcrun", ["simctl", "io", udid, "screenshot", path.join(out, name + ".png")], { stdio: "ignore" }); };
 const failures = [];
 const check = (name, ok, detail = "") => { console.log((ok ? "ok      " : "FEHLER  ") + name + (detail ? "  " + detail : "")); if (!ok) failures.push(name); };
+
+setTimeout(() => { console.log("Zeitgrenze erreicht"); try { shot("zeitgrenze"); } catch { /* no simulator */ } process.exit(1); }, 5 * 60000).unref();
 
 (async () => {
   fs.mkdirSync(out, { recursive: true });
@@ -58,7 +61,6 @@ const check = (name, ok, detail = "") => { console.log((ok ? "ok      " : "FEHLE
   await type("#ce-phone", "01711234567");
   shot("3-kontakt");
   await tap("#ce-save");
-  await tap("#draft");
   await type("#draft", "Guten Tag, der Estrich kommt am Dienstag um 7 Uhr.");
   await wait(800);
   shot("4-tastatur");
@@ -67,8 +69,7 @@ const check = (name, ok, detail = "") => { console.log((ok ? "ok      " : "FEHLE
   check("Kein Zoom beim Tippen", box.zoom < 1.05);
   check("Nichts ragt über den Rand", await js("return document.documentElement.scrollWidth <= innerWidth"));
 
-  await tap("[data-tab=contacts]").catch(() => {});
-  await js("history.back()"); await wait(700);
+  await tap("#btn-back"); await wait(700);
   for (const name of ["contacts", "calls", "tasks", "settings"]) { await tap(`[data-tab=${name}]`); shot("5-" + name); }
   await tap("[data-tab=contacts]");
   await tap("[data-do=chat]");
@@ -77,7 +78,7 @@ const check = (name, ok, detail = "") => { console.log((ok ? "ok      " : "FEHLE
   check("Keine Skriptfehler", !(await js("return errors.length")), await js("return errors.join('; ')"));
 
   // The real hand-over: Nachrichten must come up with number and text.
-  await tap("#btn-send").catch((e) => console.log("Hinweis:", e.message));
+  await touch("#btn-send").catch((e) => console.log("Hinweis:", e.message));
   await wait(2500);
   shot("6-sms-frage");
   await wd("POST", "/alert/accept", {}).catch(() => {});

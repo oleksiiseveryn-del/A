@@ -16,7 +16,7 @@ concurrency:
 jobs:
   iphone:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Start simulator, Safari driver and app
