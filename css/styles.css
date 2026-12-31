@@ -1591,3 +1591,57 @@ path.vs-art-beliebig { stroke: #4a4a6a; }
 .vs-v-punkt { fill: #1f6b8f; }
 .vs-v-mass { font: 10px system-ui, sans-serif; fill: #4a5560; }
 .vs-leer { font: 12px system-ui, sans-serif; fill: #8a949c; }
+
+/* ========================================== CAD-Bedienung der Skizze
+   Statusleiste, Befehlszeile und die Bildschirmauflage über dem
+   Zeichenfenster – die Bedienung, die man aus AutoCAD kennt. */
+.cad-overlay { position: absolute; inset: 0; pointer-events: none; z-index: 4; }
+.cadv-flaeche { display: block; }
+.cadv-marke { fill: none; stroke: #ffd24a; stroke-width: 1.6; }
+.cadv-fangname { font: 11px system-ui, sans-serif; fill: #ffd24a;
+  paint-order: stroke; stroke: rgba(10,22,34,.85); stroke-width: 3; stroke-linejoin: round; }
+.cadv-spur { stroke: #78e08f; stroke-width: 1; stroke-dasharray: 7 5; opacity: .85; }
+.cadv-gummi { stroke: #ffffff; stroke-width: 1.3; stroke-dasharray: 4 3; }
+.cadv-basis { fill: #ffd24a; }
+.cadv-faden { stroke: rgba(190,214,232,.35); stroke-width: 1; }
+.cadv-pickbox { fill: none; stroke: rgba(190,214,232,.8); stroke-width: 1; }
+.cadv-rahmen { stroke-width: 1.2; }
+.cadv-fenster { fill: rgba(60,130,220,.18); stroke: #4d8fe0; }
+.cadv-kreuzen { fill: rgba(70,190,110,.16); stroke: #4ec877; stroke-dasharray: 6 4; }
+.cadv-gewaehlt { stroke: #ffd24a; stroke-width: 3.2; opacity: .75; stroke-linecap: round; }
+.cadv-vorschau { stroke: #9fe3ff; stroke-width: 1.6; stroke-dasharray: 6 4; }
+.cadv-griff { fill: #4d8fe0; stroke: #e8f4fc; stroke-width: 1; }
+.cadv-griff-warm { fill: #ffd24a; }
+.cadv-dynbox { fill: rgba(10,22,34,.88); stroke: rgba(190,214,232,.5); stroke-width: 1; }
+.cadv-dyn { font: 12px ui-monospace, Menlo, Consolas, monospace; fill: #e8f4fc; }
+
+.cad-statusleiste { display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+  padding: 5px 8px; border-top: 1px solid var(--border); background: var(--surface-alt, #0f2438); }
+.cad-schalter { font: 600 11px system-ui, sans-serif; letter-spacing: .04em;
+  padding: 4px 9px; border-radius: 4px; border: 1px solid var(--border);
+  background: transparent; color: var(--text-muted); cursor: pointer; }
+.cad-schalter:hover { border-color: var(--accent); color: var(--text); }
+.cad-schalter.active { background: var(--accent); border-color: var(--accent); color: #0b1a26; }
+.cad-schalter.klein { padding: 3px 7px; font-size: 10px; }
+.cad-feld { display: inline-flex; align-items: center; gap: 4px; font-size: 10px;
+  color: var(--text-muted); letter-spacing: .04em; margin-left: 6px; }
+.cad-feld select { font-size: 11px; padding: 2px 4px; }
+.cad-koordinaten { margin-left: auto; font: 12px ui-monospace, Menlo, Consolas, monospace;
+  color: var(--text-muted); }
+.cad-ofangliste { display: flex; flex-wrap: wrap; gap: 10px; padding: 7px 10px;
+  border-top: 1px solid var(--border); background: var(--surface-alt, #0f2438); }
+.cad-ofangliste label { display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; color: var(--text); }
+.cad-befehlszeile { display: flex; align-items: center; gap: 7px; padding: 6px 8px;
+  border-top: 1px solid var(--border); background: var(--surface, #0b1a26); }
+.cad-prompt { font: 600 12px ui-monospace, Menlo, Consolas, monospace;
+  color: var(--accent); white-space: nowrap; }
+.cad-befehlszeile input { flex: 1 1 auto; min-width: 0; font: 13px ui-monospace, Menlo, Consolas, monospace;
+  padding: 5px 8px; }
+.cad-verlauf { max-height: 86px; overflow-y: auto; padding: 4px 10px;
+  font: 11px ui-monospace, Menlo, Consolas, monospace; color: var(--text-muted);
+  border-top: 1px solid var(--border); background: var(--surface, #0b1a26); }
+.cad-verlauf div { padding: 1px 0; }
+.cad-verlauf .cad-echo { color: var(--accent); }
+.cad-verlauf .cad-fehler { color: #ff9f9f; }
+.canvas-wrap.cad-zeichnet { cursor: none; }

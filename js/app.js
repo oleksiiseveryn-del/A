@@ -321,8 +321,16 @@
       result.setCameraState(state);
       syncing = false;
     },
-    onPlanePick: (point) => handlePick(snapToGrid(point)),
-    onNodePick: (snap) => handlePick(snap, snap.index),
+    /* Die CAD-Ebene bekommt den Klick zuerst: läuft ein Befehl oder wird
+       gewählt, verarbeitet sie ihn. Sonst gilt der Zeichenmodus wie bisher. */
+    onPlanePick: (point, ereignis) => {
+      if (ereignis && cadVerarbeiteKlick(ereignis)) return;
+      handlePick(snapToGrid(point));
+    },
+    onNodePick: (snap, ereignis) => {
+      if (ereignis && cadVerarbeiteKlick(ereignis)) return;
+      handlePick(snap, snap.index);
+    },
     onHover: (event) => updatePreview(event),
   });
 
@@ -371,7 +379,10 @@
     : "Rechte Maustaste dreht das Modell, Mausrad zoomt, ESC bricht ab.";
 
   const MODE_HINTS = {
-    draw: `Zeichnen: Anfangs- und Endpunkt auf der Arbeitsebene ${tippen}. ${NAVIGATION}`,
+    draw: `Zeichnen: Anfangs- und Endpunkt auf der Arbeitsebene ${tippen} – oder in der `
+      + "Befehlszeile L für Linie, dann Punkte als 3;4, @3;4 oder @5<45. "
+      + `Objekte anklicken oder mit einem Rahmen wählen, dann V, KO, DH, ST. „?“ zeigt alle `
+      + `Befehle. ${NAVIGATION}`,
     orbit: TABLET
       ? "Navigieren: Wischen dreht das Modell, Aufziehen mit zwei Fingern zoomt, Schieben mit zwei Fingern verschiebt."
       : "Navigieren: Ziehen dreht das Modell, Umschalt+Ziehen verschiebt, Mausrad zoomt.",
@@ -6505,6 +6516,1195 @@
     saveFile(`Skript_${name}.csv`, "﻿" + zuCsv(rows), "text/csv;charset=utf-8;");
     setStatus("Knoten, Verbindungen, angezeigte Werte und erzeugte Bauteile als CSV ausgegeben.", "ok");
   });
+
+  /* ============================== CAD-Bedienung der Skizze */
+
+  /* Schalter der Statusleiste – wie FANG, ORTHO, POLAR in AutoCAD. */
+  const cadSchalter = { fang: false, raster: true, ortho: false, polar: false,
+    ofang: true, dyn: true };
+  const cadOfangArten = Object.assign({}, CAD_FANG_STANDARD);
+
+  /* Der laufende Befehl. `werte` sammelt, was die Schritte ergeben. */
+  const cadLauf = { id: null, befehl: null, schritt: 0, werte: [], punkte: [],
+    auswahl: [], basis: null };
+  let cadZeiger = null;            // Zeigerpunkt in Ebenenkoordinaten
+  let cadZeigerBild = null;        // derselbe Punkt in Bildpunkten
+  let cadFangTreffer = null;
+  let cadSpurInfo = null;
+  let cadRahmen = null;            // Auswahlrahmen in Bildpunkten
+  let cadRahmenStart = null;
+  let cadLetzterBefehl = null;
+  const cadVerlaufZeilen = [];
+  const cadUndoStapel = [];
+  const cadRedoStapel = [];
+
+  const cadEl = (id) => document.getElementById(id);
+
+  /** Aktuelle Arbeitsebene als Abbildung. */
+  function cadEbeneJetzt() {
+    return { ebene: cadEbene(sketch.workPlane.axis), offset: sketch.workPlane.offset || 0 };
+  }
+
+  /**
+   * Zeichenobjekte der Arbeitsebene sammeln.
+   *
+   * Aufgenommen wird, was in der Arbeitsebene liegt – wie in AutoCAD
+   * gezeichnet wird, was auf dem BKS liegt. Bauteile in anderen Ebenen
+   * bleiben unberührt; sonst würde ein Befehl Dinge fassen, die man gar
+   * nicht sieht.
+   */
+  function cadObjekte() {
+    const { ebene, offset } = cadEbeneJetzt();
+    const inEbene = (p) => p && Math.abs((p[ebene.fix] || 0) - offset) < 0.01;
+    const kanten = [];
+    const punkte = [];
+
+    model.members.forEach((m) => {
+      const a = model.nodes[m.a], b = model.nodes[m.b];
+      if (!a || !b || !inEbene(a) || !inEbene(b)) return;
+      kanten.push({ id: m.id, quelle: "stab", a: cad2d(a, ebene), b: cad2d(b, ebene),
+        bezeichnung: memberLabel(m) });
+    });
+    model.elements.forEach((el) => {
+      if (!el.p2 || !inEbene(el.p1) || !inEbene(el.p2)) return;
+      kanten.push({ id: el.id, quelle: "bauteil", a: cad2d(el.p1, ebene), b: cad2d(el.p2, ebene),
+        bezeichnung: bauteilBezeichnung(el) });
+    });
+    model.beton.forEach((b) => {
+      if (!inEbene(b.p1)) return;
+      if (b.p2 && inEbene(b.p2)) {
+        kanten.push({ id: b.id, quelle: "beton", a: cad2d(b.p1, ebene), b: cad2d(b.p2, ebene),
+          bezeichnung: betonBezeichnung(b) });
+      } else if (!b.p2) {
+        const q = cad2d(b.p1, ebene);
+        punkte.push({ id: b.id, quelle: "beton", u: q.u, v: q.v,
+          bezeichnung: betonBezeichnung(b) });
+      }
+    });
+    return { kanten, punkte };
+  }
+
+  /** Eine Kante aus Quelle und Nummer wiederfinden. */
+  function cadKante(ref) {
+    const o = cadObjekte();
+    return o.kanten.find((k) => k.id === ref.id && k.quelle === ref.quelle)
+      || o.punkte.find((p) => p.id === ref.id && p.quelle === ref.quelle) || null;
+  }
+
+  /* ---- Rückmeldung in der Befehlszeile */
+
+  function cadMeldung(text, art) {
+    cadVerlaufZeilen.push({ text, art });
+    if (cadVerlaufZeilen.length > 60) cadVerlaufZeilen.shift();
+    const v = cadEl("cadVerlauf");
+    v.innerHTML = cadVerlaufZeilen.map((z) =>
+      `<div class="${z.art ? `cad-${z.art}` : ""}">${z.text
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;")}</div>`).join("");
+    v.scrollTop = v.scrollHeight;
+  }
+
+  function cadFrage(text) {
+    cadEl("cadPrompt").textContent = text ? `${text}:` : "Befehl:";
+  }
+
+  /* ---- Fang, Spur und Zeiger */
+
+  /**
+   * Den Punkt unter dem Zeiger bestimmen: erst frei auf der
+   * Arbeitsebene, dann Spur, dann Objektfang. Der Objektfang hat das
+   * letzte Wort – er ist der genaueste.
+   */
+  function cadPunktAusEreignis(ereignis) {
+    const roh = sketch.pointOnWorkPlane(ereignis);
+    if (!roh) return null;
+    const { ebene } = cadEbeneJetzt();
+    let q = cad2d(roh, ebene);
+    cadSpurInfo = null;
+    cadFangTreffer = null;
+
+    const basis = cadLauf.basis;
+    if (basis && (cadSchalter.ortho || cadSchalter.polar)) {
+      const s = cadSpur(basis, q, { ortho: cadSchalter.ortho, polar: cadSchalter.polar,
+        schritt: parseFloat(cadEl("cadPolarSchritt").value) || 45 });
+      q = { u: s.u, v: s.v };
+      cadSpurInfo = s.spur;
+    }
+
+    if (cadSchalter.ofang || cadSchalter.fang) {
+      const arten = Object.assign({}, cadOfangArten);
+      if (!cadSchalter.ofang) {
+        Object.keys(arten).forEach((k) => { if (k !== "raster") arten[k] = false; });
+      }
+      arten.raster = cadSchalter.fang;
+      const o = cadObjekte();
+      // Der Fangumkreis gilt am Bildschirm, nicht in der Zeichnung
+      const radius = sketch.meterJeBildpunkt() * 14;
+      const treffer = cadFang(q, o.kanten, o.punkte, {
+        radius, arten, basis,
+        raster: cadSchalter.fang ? (parseFloat(cadEl("gridStep").value) || 0.5) : 0,
+      });
+      if (treffer) {
+        cadFangTreffer = treffer;
+        // Eine Spur, die auf einen Fangpunkt trifft, gibt ihm den Vortritt
+        q = { u: treffer.u, v: treffer.v };
+      }
+    }
+    return q;
+  }
+
+  /** Ebenenpunkt in den Raum und auf den Bildschirm. */
+  function cadNachBild(q) {
+    const { ebene, offset } = cadEbeneJetzt();
+    return sketch.toScreen(cad3d(q, ebene, offset));
+  }
+  function cadNachRaum(q) {
+    const { ebene, offset } = cadEbeneJetzt();
+    return cad3d(q, ebene, offset);
+  }
+
+  /* ---- Bildschirmauflage */
+
+  function cadZeichneAuflage() {
+    const ziel = cadEl("cadOverlay");
+    if (!ziel) return;
+    if (!cadAktiv() && !cadZeiger && !cadLauf.auswahl.length) { ziel.innerHTML = ""; return; }
+    const groesse = sketch.screenGroesse();
+    const zeigerBild = cadZeigerBild;
+    const basisBild = cadLauf.basis ? cadNachBild(cadLauf.basis) : null;
+    const o = cadObjekte();
+
+    const kanteBild = (k) => {
+      const a = cadNachBild(k.a), b = cadNachBild(k.b);
+      return { x1: a.x, y1: a.y, x2: b.x, y2: b.y };
+    };
+    const hervor = cadLauf.auswahl.map((ref) => {
+      const k = cadKante(ref);
+      return k && k.a ? kanteBild(k) : null;
+    }).filter(Boolean);
+    const griffe = [];
+    cadLauf.auswahl.forEach((ref) => {
+      const k = cadKante(ref);
+      if (!k) return;
+      if (k.a) {
+        [k.a, k.b, { u: (k.a.u + k.b.u) / 2, v: (k.a.v + k.b.v) / 2 }].forEach((p) => {
+          const b = cadNachBild(p);
+          griffe.push({ x: b.x, y: b.y });
+        });
+      } else {
+        const b = cadNachBild(k);
+        griffe.push({ x: b.x, y: b.y });
+      }
+    });
+
+    const vorschau = cadVorschauLinien().map(kanteBild);
+
+    let masstext = null;
+    if (cadSchalter.dyn && cadZeiger && cadAktiv()) {
+      masstext = cadDynText(cadLauf.basis, cadZeiger, cadFangTreffer);
+    }
+
+    ziel.innerHTML = cadOverlaySVG({
+      groesse,
+      zeiger: zeigerBild,
+      fang: cadFangTreffer && cadFangTreffer.marke !== "keine" && zeigerBild
+        ? Object.assign({}, cadNachBild(cadFangTreffer),
+          { marke: cadFangTreffer.marke, name: cadFangTreffer.name }) : null,
+      basis: basisBild,
+      gummiband: !!(cadLauf.basis && zeigerBild && cadBrauchtPunkt()),
+      spur: cadSpurInfo,
+      rahmen: cadRahmen,
+      griffe, hervor, vorschau, masstext,
+      /* Das Fadenkreuz steht immer über der Zeichenfläche, wie in jedem
+         Zeichenprogramm – nur im Navigationsmodus nicht, dort ist das
+         Fenster eine reine 3D-Ansicht. */
+      fadenkreuz: mode !== "orbit" && !!zeigerBild,
+    });
+    cadEl("sketchView").classList.toggle("cad-zeichnet", mode !== "orbit" && !!zeigerBild);
+
+    if (cadZeiger) {
+      cadEl("cadKoordinaten").textContent =
+        `${cadZahlText(cadZeiger.u, 3)} / ${cadZahlText(cadZeiger.v, 3)}`;
+    }
+  }
+
+  /** Vorschau der Änderung, solange der Befehl läuft. */
+  function cadVorschauLinien() {
+    if (!cadAktiv() || !cadZeiger || !cadLauf.basis) return [];
+    const id = cadLauf.id;
+    const versatz = { u: cadZeiger.u - cadLauf.basis.u, v: cadZeiger.v - cadLauf.basis.v };
+    const linien = [];
+    if (id === "verschieben" || id === "kopieren") {
+      cadLauf.auswahl.forEach((ref) => {
+        const k = cadKante(ref);
+        if (!k || !k.a) return;
+        linien.push({ a: cadVerschiebePunkt(k.a, versatz), b: cadVerschiebePunkt(k.b, versatz) });
+      });
+    } else if (id === "rechteck" && cadLauf.punkte.length === 1) {
+      const a = cadLauf.punkte[0], b = cadZeiger;
+      const e = [a, { u: b.u, v: a.v }, b, { u: a.u, v: b.v }];
+      for (let i = 0; i < 4; i++) linien.push({ a: e[i], b: e[(i + 1) % 4] });
+    }
+    return linien;
+  }
+
+  const cadAktiv = () => cadLauf.befehl !== null;
+
+  /** Erwartet der laufende Schritt einen Punkt? */
+  function cadBrauchtPunkt() {
+    if (!cadAktiv()) return false;
+    const s = cadSchrittJetzt();
+    return !!s && (s.art === "punkt" || s.art === "objektPunkt");
+  }
+
+  function cadSchrittJetzt() {
+    if (!cadLauf.befehl || !cadLauf.befehl.schritte) return null;
+    const i = Math.min(cadLauf.schritt, cadLauf.befehl.schritte.length - 1);
+    return cadLauf.befehl.schritte[i];
+  }
+
+  /* ---- Rücknahme */
+
+  /**
+   * Ein Abbild der Zeichnungsgeometrie.
+   *
+   * Nur die Geometrie, nicht das ganze Projekt: die Rücknahme soll den
+   * letzten Zeichenschritt zurücknehmen und nicht Eingabefelder anderer
+   * Register umwerfen.
+   */
+  function cadSchnappschuss() {
+    return JSON.stringify({
+      knoten: model.nodes,
+      staebe: Array.from(model.members.entries()),
+      bauteile: Array.from(model.elements.entries()),
+      beton: Array.from(model.beton.entries()),
+      auflager: Array.from(model.supports.entries()),
+      lasten: Array.from(model.loads.entries()),
+      ids: [model.nextId, model.nextElementId, model.nextBetonId],
+    });
+  }
+
+  function cadSchnappschussZurueck(text) {
+    const d = JSON.parse(text);
+    model.nodes = d.knoten;
+    model.members = new Map(d.staebe);
+    model.elements = new Map(d.bauteile);
+    model.beton = new Map(d.beton);
+    model.supports = new Map(d.auflager);
+    model.loads = new Map(d.lasten);
+    model.nextId = d.ids[0];
+    model.nextElementId = d.ids[1];
+    model.nextBetonId = d.ids[2];
+    lastSolution = null;
+  }
+
+  /** Vor jeder Änderung sichern. */
+  function cadMerken() {
+    cadUndoStapel.push(cadSchnappschuss());
+    if (cadUndoStapel.length > 40) cadUndoStapel.shift();
+    cadRedoStapel.length = 0;
+  }
+
+  function cadZurueck() {
+    if (!cadUndoStapel.length) { cadMeldung("Nichts zurückzunehmen.", "fehler"); return; }
+    cadRedoStapel.push(cadSchnappschuss());
+    cadSchnappschussZurueck(cadUndoStapel.pop());
+    cadLauf.auswahl = [];
+    refreshAll();
+    cadZeichneAuflage();
+    cadMeldung("Zurückgenommen.");
+  }
+
+  function cadWieder() {
+    if (!cadRedoStapel.length) { cadMeldung("Nichts wiederherzustellen.", "fehler"); return; }
+    cadUndoStapel.push(cadSchnappschuss());
+    cadSchnappschussZurueck(cadRedoStapel.pop());
+    cadLauf.auswahl = [];
+    refreshAll();
+    cadZeichneAuflage();
+    cadMeldung("Wiederhergestellt.");
+  }
+
+  /* ---- Befehlsablauf */
+
+  function cadBefehlStart(id) {
+    const b = CAD_BEFEHLE[id];
+    if (!b) return;
+    cadLauf.id = id;
+    cadLauf.befehl = b;
+    cadLauf.schritt = 0;
+    cadLauf.werte = [];
+    cadLauf.punkte = [];
+    cadLauf.basis = null;
+    cadRahmen = null;
+    if (!b.sofort) cadLetzterBefehl = id;
+    cadMeldung(`${b.name}`, "echo");
+
+    if (b.sofort) {
+      cadSofort(id);
+      cadBefehlEnde(true);
+      return;
+    }
+    // Eine bestehende Auswahl gilt weiter: wer erst wählt und dann den
+    // Befehl aufruft, hat wie in AutoCAD schon gewählt
+    if (b.schritte[0].art === "auswahl" && cadLauf.auswahl.length) {
+      cadMeldung(`${cadLauf.auswahl.length} Objekte bereits gewählt.`);
+      cadLauf.schritt = 1;
+    } else if (b.schritte[0].art !== "auswahl") {
+      cadLauf.auswahl = [];
+    }
+    cadSchrittFragen();
+  }
+
+  function cadSchrittFragen() {
+    const s = cadSchrittJetzt();
+    if (!s) return;
+    let text = s.text;
+    if (s.standard !== undefined) text += ` <${cadZahlText(s.standard, 2)}>`;
+    cadFrage(text);
+    cadEl("cadEingabe").focus();
+    cadZeichneAuflage();
+  }
+
+  function cadBefehlEnde(still) {
+    const name = cadLauf.befehl ? cadLauf.befehl.name : "";
+    cadLauf.id = null;
+    cadLauf.befehl = null;
+    cadLauf.schritt = 0;
+    cadLauf.werte = [];
+    cadLauf.punkte = [];
+    cadLauf.basis = null;
+    /* Die Auswahl wird aufgehoben, sobald ein Befehl fertig ist. Bliebe
+       sie stehen, griffe der nächste Befehl stillschweigend auf sie zu
+       und fragte gar nicht erst – das überrascht. Wer vorher wählt und
+       danach den Befehl aufruft, wird weiterhin nicht nochmal gefragt. */
+    cadLauf.auswahl = [];
+    cadRahmen = null;
+    cadRahmenStart = null;
+    cadSpurInfo = null;
+    cadFrage("");
+    cadEl("sketchView").classList.remove("cad-zeichnet");
+    cadZeichneAuflage();
+    if (!still && name) cadMeldung(`${name} beendet.`);
+  }
+
+  function cadAbbruch() {
+    if (!cadAktiv()) {
+      if (cadLauf.auswahl.length) {
+        cadLauf.auswahl = [];
+        cadZeichneAuflage();
+        cadMeldung("Auswahl aufgehoben.");
+      }
+      return;
+    }
+    const name = cadLauf.befehl.name;
+    cadBefehlEnde(true);
+    cadMeldung(`${name} abgebrochen.`, "fehler");
+  }
+
+  /** Befehle ohne Schritte. */
+  function cadSofort(id) {
+    if (id === "zurueck") cadZurueck();
+    else if (id === "wieder") cadWieder();
+    else if (id === "zoomGrenzen") {
+      const ecken = model.nodes.slice();
+      model.elements.forEach((e) => { ecken.push(e.p1); if (e.p2) ecken.push(e.p2); });
+      model.beton.forEach((b) => { ecken.push(b.p1); if (b.p2) ecken.push(b.p2); });
+      if (ecken.length) { sketch.frameContent(ecken); result.frameContent(ecken); }
+      cadMeldung(`Alles ins Bild gerückt (${ecken.length} Punkte).`);
+      cadZeichneAuflage();
+    } else if (id === "abbrechen") cadAbbruch();
+  }
+
+  /**
+   * Einen Schrittwert annehmen und weitergehen.
+   *
+   * Wiederholte Schritte (Linienzug, mehrfaches Kopieren, Stutzen)
+   * bleiben stehen, bis Enter kommt – wie in AutoCAD.
+   */
+  function cadWertAnnehmen(wert) {
+    const s = cadSchrittJetzt();
+    if (!s) return;
+    cadLauf.werte[cadLauf.schritt] = wert;
+    if (s.art === "punkt") cadLauf.punkte.push(wert);
+
+    if (s.wiederholt) {
+      cadZwischenschritt();
+      if (s.art === "punkt") cadLauf.basis = wert;
+      cadSchrittFragen();
+      return;
+    }
+    if (s.art === "punkt" && cadLauf.schritt + 1 < cadLauf.befehl.schritte.length) {
+      cadLauf.basis = wert;
+    }
+    cadLauf.schritt += 1;
+    if (cadLauf.schritt >= cadLauf.befehl.schritte.length) {
+      cadAusfuehren();
+      return;
+    }
+    cadSchrittFragen();
+  }
+
+  /**
+   * Was schon während eines wiederholten Schrittes geschieht.
+   *
+   * Jeder Abschnitt eines Linienzugs und jede Kopie entsteht sofort und
+   * ist sofort zu sehen – wie in AutoCAD, wo die Linie beim zweiten
+   * Punkt steht und nicht erst beim Beenden des Befehls.
+   */
+  function cadZwischenschritt() {
+    const id = cadLauf.id;
+    let getan = 0;
+    if (id === "linie" && cadLauf.punkte.length >= 2) {
+      const n = cadLauf.punkte.length;
+      const a = cadLauf.punkte[n - 2], b = cadLauf.punkte[n - 1];
+      if (cadZeichneStrecke(a, b)) {
+        getan = 1;
+        cadMeldung(`Abschnitt ${cadZahlText(cadAbstand(a, b), 3)} m · `
+          + `${cadZahlText(cadWinkelNormal(cadWinkel(a, b)), 1)}°`, "echo");
+      }
+    } else if (id === "kopieren" && cadLauf.punkte.length >= 2) {
+      const basis = cadLauf.punkte[0];
+      const ziel = cadLauf.punkte[cadLauf.punkte.length - 1];
+      cadMerken();
+      getan = cadKopiereAuswahl({ u: ziel.u - basis.u, v: ziel.v - basis.v });
+      cadMeldung(`${getan} Kopien angelegt.`, "echo");
+    } else if (id === "flaeche" && cadLauf.punkte.length >= 2) {
+      const f = cadFlaeche(cadLauf.punkte);
+      cadMeldung(`${cadLauf.punkte.length} Punkte · Umfang `
+        + `${cadZahlText(f.umfang, 3)} m · Fläche ${cadZahlText(f.flaeche, 3)} m²`);
+    }
+    if (getan) { pruneNodes(); refreshAll(); cadZeichneAuflage(); }
+  }
+
+  /** Enter im wiederholten Schritt: Befehl abschließen. */
+  function cadEnterImSchritt() {
+    const s = cadSchrittJetzt();
+    if (!s) return false;
+    if (!s.wiederholt) return false;
+    if (cadLauf.id === "flaeche") { cadAusfuehren(); return true; }
+    const n = cadLauf.punkte.length;
+    const id = cadLauf.id;
+    cadBefehlEnde();
+    if (id === "linie" && n >= 2) {
+      setStatus(`Linienzug mit ${n - 1} Abschnitten über ${n} Punkte gezeichnet.`, "ok");
+    }
+    return true;
+  }
+
+  /* ---- Die einzelnen Befehle ausführen */
+
+  function cadAusfuehren() {
+    const id = cadLauf.id;
+    const w = cadLauf.werte;
+    try {
+      if (id === "rechteck") {
+        const a = w[0], b = w[1];
+        cadMerken();
+        const e = [a, { u: b.u, v: a.v }, b, { u: a.u, v: b.v }];
+        let n = 0;
+        for (let i = 0; i < 4; i++) if (cadZeichneStrecke(e[i], e[(i + 1) % 4], true)) n += 1;
+        cadFertig(`Rechteck ${cadZahlText(Math.abs(b.u - a.u), 2)} × `
+          + `${cadZahlText(Math.abs(b.v - a.v), 2)} m aus ${n} Teilen.`);
+      } else if (id === "polygon") {
+        const seiten = Math.max(3, Math.round(w[0]));
+        const mitte = w[1], ecke = w[2];
+        cadMerken();
+        const r = cadAbstand(mitte, ecke);
+        const w0 = Math.atan2(ecke.v - mitte.v, ecke.u - mitte.u);
+        const p = [];
+        for (let i = 0; i < seiten; i++) {
+          const a = w0 + (2 * Math.PI * i) / seiten;
+          p.push({ u: mitte.u + r * Math.cos(a), v: mitte.v + r * Math.sin(a) });
+        }
+        let n = 0;
+        for (let i = 0; i < seiten; i++) if (cadZeichneStrecke(p[i], p[(i + 1) % seiten], true)) n += 1;
+        cadFertig(`${seiten}-Eck mit Umkreis ${cadZahlText(r, 3)} m aus ${n} Teilen.`);
+      } else if (id === "verschieben") {
+        const d = { u: w[2].u - w[1].u, v: w[2].v - w[1].v };
+        cadMerken();
+        const n = cadAendereAuswahl((p) => cadVerschiebePunkt(p, d));
+        cadFertig(`${n} Objekte um ${cadZahlText(Math.hypot(d.u, d.v), 3)} m verschoben.`);
+      } else if (id === "drehen") {
+        const mitte = w[1], winkel = w[2];
+        cadMerken();
+        const n = cadAendereAuswahl((p) => cadDrehePunkt(p, mitte, winkel));
+        cadFertig(`${n} Objekte um ${cadZahlText(winkel, 2)}° gedreht.`);
+      } else if (id === "spiegeln") {
+        const a = w[1], b = w[2], loeschen = w[3] === "ja";
+        cadMerken();
+        let n;
+        if (loeschen) n = cadAendereAuswahl((p) => cadSpiegelePunkt(p, a, b));
+        else n = cadKopiereAuswahl(null, (p) => cadSpiegelePunkt(p, a, b));
+        cadFertig(`${n} Objekte gespiegelt${loeschen ? ", Quelle gelöscht" : ""}.`);
+      } else if (id === "versetzen") {
+        const abstand = w[0], ref = w[1], seite = w[2];
+        const k = cadKante(ref);
+        if (!k || !k.a) throw new Error("Das gewählte Objekt ist keine Linie.");
+        const neu = cadVersetzen(k, abstand, seite);
+        cadMerken();
+        cadZeichneStrecke(neu.a, neu.b, true, ref.quelle);
+        cadFertig(`Parallele im Abstand ${cadZahlText(abstand, 3)} m angelegt.`);
+        // Versetzen läuft weiter, wie in AutoCAD
+        cadLauf.id = "versetzen"; cadLauf.befehl = CAD_BEFEHLE.versetzen;
+        cadLauf.schritt = 1; cadLauf.werte = [abstand]; cadLauf.basis = null;
+        cadSchrittFragen();
+        return;
+      } else if (id === "reihe") {
+        const versaetze = cadReiheRechteck(w[1], w[2], w[3], w[4]);
+        cadMerken();
+        let n = 0;
+        versaetze.forEach((d) => { n += cadKopiereAuswahl(d); });
+        cadFertig(`Reihe ${Math.round(w[1])} × ${Math.round(w[2])}: ${n} Objekte angelegt.`);
+      } else if (id === "loeschen") {
+        cadMerken();
+        const n = cadLoescheAuswahl();
+        cadFertig(`${n} Objekte gelöscht.`);
+      } else if (id === "messen") {
+        const a = w[0], b = w[1];
+        const l = cadAbstand(a, b);
+        const winkel = cadWinkelNormal(cadWinkel(a, b));
+        cadMeldung(`Abstand ${cadZahlText(l, 4)} m · Winkel ${cadZahlText(winkel, 2)}° · `
+          + `Δ ${cadZahlText(b.u - a.u, 3)} / ${cadZahlText(b.v - a.v, 3)}`, "echo");
+        setStatus(`Gemessen: ${cadZahlText(l, 4)} m, Winkel ${cadZahlText(winkel, 2)}°.`, "ok");
+        cadBefehlEnde(true);
+        return;
+      } else if (id === "flaeche") {
+        const f = cadFlaeche(cadLauf.punkte);
+        cadMeldung(`Fläche ${cadZahlText(f.flaeche, 3)} m² · Umfang ${cadZahlText(f.umfang, 3)} m · `
+          + `${cadLauf.punkte.length} Punkte`, "echo");
+        setStatus(`Fläche ${cadZahlText(f.flaeche, 3)} m², Umfang ${cadZahlText(f.umfang, 3)} m.`, "ok");
+        cadBefehlEnde(true);
+        return;
+      } else if (id === "ecke") {
+        const r1 = w[0], r2 = w[1];
+        const k1 = cadKante(r1.ref), k2 = cadKante(r2.ref);
+        if (!k1 || !k2 || !k1.a || !k2.a) throw new Error("Zwei Linien wählen.");
+        const e = cadEcke(k1, r1.punkt, k2, r2.punkt);
+        if (!e) throw new Error("Die beiden Linien sind parallel – es gibt keine Ecke.");
+        cadMerken();
+        cadSetzeKante(r1.ref, e.eins.a, e.eins.b);
+        cadSetzeKante(r2.ref, e.zwei.a, e.zwei.b);
+        cadFertig(`Ecke bei ${cadZahlText(e.punkt.u, 3)} / ${cadZahlText(e.punkt.v, 3)} gebildet.`);
+      }
+    } catch (fehler) {
+      cadMeldung(fehler.message || String(fehler), "fehler");
+      setStatus(fehler.message || String(fehler), "error");
+      cadBefehlEnde(true);
+    }
+  }
+
+  function cadFertig(text) {
+    pruneNodes();
+    refreshAll();
+    cadMeldung(text, "echo");
+    setStatus(text, "ok");
+    cadBefehlEnde(true);
+  }
+
+  /* ---- Geometrie ins Modell schreiben */
+
+  /**
+   * Eine Strecke zeichnen – als das, was der Zeichenmodus gerade anlegt.
+   *
+   * Im Modus „Stab zeichnen“ entsteht ein Stahlstab, im Modus „Bauteil“
+   * eine Wand, im Modus „Betonteil“ ein Betonbauteil. Der Befehl kennt
+   * die Bauteilarten nicht selbst; er zeichnet das, was eingestellt ist.
+   */
+  function cadZeichneStrecke(a, b, ohneMerken, quelle) {
+    if (cadAbstand(a, b) < 1e-6) return null;
+    if (!ohneMerken) cadMerken();
+    const p1 = cadNachRaum(a), p2 = cadNachRaum(b);
+    const art = quelle || (mode === "bauteil" ? "bauteil" : mode === "beton" ? "beton" : "stab");
+    if (art === "bauteil") {
+      const kind = document.getElementById("bauteilTyp").value;
+      if (BAUTEILTYPEN[kind] && BAUTEILTYPEN[kind].form !== "linie") return null;
+      erzeugeBauteil(kind, p1, p2);
+      return true;
+    }
+    if (art === "beton") {
+      const kind = document.getElementById("betonTyp").value;
+      if (BETONTEILTYPEN[kind] && BETONTEILTYPEN[kind].form === "punkt") return null;
+      erzeugeBetonteil(kind, p1, p2);
+      return true;
+    }
+    const m = addMember(findOrCreateNode(p1), findOrCreateNode(p2));
+    return !!m;
+  }
+
+  /** Die Endpunkte einer vorhandenen Kante neu setzen. */
+  function cadSetzeKante(ref, a, b) {
+    const p1 = cadNachRaum(a), p2 = cadNachRaum(b);
+    if (ref.quelle === "stab") {
+      const m = model.members.get(ref.id);
+      if (!m) return false;
+      m.a = findOrCreateNode(p1);
+      m.b = findOrCreateNode(p2);
+      return m.a !== m.b;
+    }
+    if (ref.quelle === "bauteil") {
+      const el = model.elements.get(ref.id);
+      if (!el) return false;
+      el.p1 = p1; el.p2 = p2;
+      return true;
+    }
+    const bt = model.beton.get(ref.id);
+    if (!bt) return false;
+    bt.p1 = p1;
+    if (bt.p2) bt.p2 = p2;
+    return true;
+  }
+
+  /** Jede Kante der Auswahl über eine Punktabbildung ändern. */
+  function cadAendereAuswahl(abbildung) {
+    let n = 0;
+    cadLauf.auswahl.forEach((ref) => {
+      const k = cadKante(ref);
+      if (!k) return;
+      if (k.a) { if (cadSetzeKante(ref, abbildung(k.a), abbildung(k.b))) n += 1; }
+      else {
+        // Punktbauteil (Stütze, Fundament)
+        const bt = model.beton.get(ref.id);
+        if (bt) { bt.p1 = cadNachRaum(abbildung(k)); n += 1; }
+      }
+    });
+    return n;
+  }
+
+  /**
+   * Die Auswahl kopiert anlegen.
+   *
+   * Entweder um einen Vektor versetzt oder über eine freie Abbildung
+   * (zum Spiegeln). Kopiert wird als dieselbe Bauteilart wie das
+   * Vorbild, mit seinen Eigenschaften – ein kopierter Unterzug bleibt
+   * ein Unterzug.
+   */
+  function cadKopiereAuswahl(versatz, abbildung) {
+    const f = abbildung || ((p) => cadVerschiebePunkt(p, versatz));
+    let n = 0;
+    cadLauf.auswahl.forEach((ref) => {
+      const k = cadKante(ref);
+      if (!k) return;
+      if (ref.quelle === "stab" && k.a) {
+        const vorbild = model.members.get(ref.id);
+        const m = addMember(findOrCreateNode(cadNachRaum(f(k.a))),
+          findOrCreateNode(cadNachRaum(f(k.b))));
+        if (m && vorbild) {
+          m.type = vorbild.type; m.family = vorbild.family;
+          m.profile = vorbild.profile; m.steelGrade = vorbild.steelGrade;
+          n += 1;
+        }
+      } else if (ref.quelle === "bauteil" && k.a) {
+        const v = model.elements.get(ref.id);
+        if (!v) return;
+        const id = model.nextElementId++;
+        model.elements.set(id, Object.assign({}, v, { id,
+          p1: cadNachRaum(f(k.a)), p2: cadNachRaum(f(k.b)),
+          layers: v.layers.map((l) => Object.assign({}, l)) }));
+        n += 1;
+      } else if (ref.quelle === "beton") {
+        const v = model.beton.get(ref.id);
+        if (!v) return;
+        const id = model.nextBetonId++;
+        const neu = Object.assign({}, v, { id, masse: Object.assign({}, v.masse) });
+        if (k.a) { neu.p1 = cadNachRaum(f(k.a)); neu.p2 = cadNachRaum(f(k.b)); }
+        else { neu.p1 = cadNachRaum(f(k)); neu.p2 = null; }
+        model.beton.set(id, neu);
+        n += 1;
+      }
+    });
+    return n;
+  }
+
+  function cadLoescheAuswahl() {
+    let n = 0;
+    cadLauf.auswahl.forEach((ref) => {
+      if (ref.quelle === "stab") { if (model.members.delete(ref.id)) n += 1; }
+      else if (ref.quelle === "bauteil") {
+        if (model.elements.delete(ref.id)) {
+          Array.from(model.openings.values())
+            .filter((o) => o.elementId === ref.id)
+            .forEach((o) => model.openings.delete(o.id));
+          n += 1;
+        }
+      } else if (ref.quelle === "beton") { if (model.beton.delete(ref.id)) n += 1; }
+    });
+    cadLauf.auswahl = [];
+    return n;
+  }
+
+  /**
+   * Eine neue Kante derselben Art und mit denselben Eigenschaften anlegen.
+   *
+   * Beim Stutzen in der Mitte bleibt ein zweites Reststück übrig; es
+   * muss ein eigenes Bauteil werden und dabei Profil, Güte oder
+   * Schichtaufbau des Vorbilds behalten.
+   */
+  function cadNeueKanteWie(ref, a, b) {
+    const p1 = cadNachRaum(a), p2 = cadNachRaum(b);
+    if (ref.quelle === "stab") {
+      const vorbild = model.members.get(ref.id);
+      const m = addMember(findOrCreateNode(p1), findOrCreateNode(p2));
+      if (m && vorbild) {
+        m.type = vorbild.type; m.family = vorbild.family;
+        m.profile = vorbild.profile; m.steelGrade = vorbild.steelGrade;
+      }
+      return m;
+    }
+    if (ref.quelle === "bauteil") {
+      const v = model.elements.get(ref.id);
+      if (!v) return null;
+      const id = model.nextElementId++;
+      const neu = Object.assign({}, v, { id, p1, p2,
+        layers: v.layers.map((l) => Object.assign({}, l)) });
+      model.elements.set(id, neu);
+      return neu;
+    }
+    const v = model.beton.get(ref.id);
+    if (!v) return null;
+    const id = model.nextBetonId++;
+    const neu = Object.assign({}, v, { id, p1, p2: v.p2 ? p2 : null,
+      masse: Object.assign({}, v.masse) });
+    model.beton.set(id, neu);
+    return neu;
+  }
+
+  /** Stutzen und Dehnen auf eine angeklickte Kante anwenden. */
+  function cadStutzenDehnen(ref, punkt, dehnen) {
+    const o = cadObjekte();
+    const k = o.kanten.find((x) => x.id === ref.id && x.quelle === ref.quelle);
+    if (!k) return;
+    const andere = o.kanten.filter((x) => !(x.id === k.id && x.quelle === k.quelle));
+    if (dehnen) {
+      const neu = cadDehnen(k, andere, punkt);
+      if (!neu) { cadMeldung("Keine Grenzkante in dieser Richtung.", "fehler"); return; }
+      cadMerken();
+      cadSetzeKante(ref, neu.a, neu.b);
+      pruneNodes(); refreshAll(); cadZeichneAuflage();
+      cadMeldung(`${k.bezeichnung} gedehnt auf ${cadZahlText(cadAbstand(neu.a, neu.b), 3)} m.`, "echo");
+      return;
+    }
+    const erg = cadStutzen(k, andere, punkt);
+    if (!erg) { cadMeldung("Keine Schneidkante auf diesem Stück.", "fehler"); return; }
+    cadMerken();
+    if (!erg.reste.length) {
+      cadLauf.auswahl = [ref];
+      cadLoescheAuswahl();
+      cadMeldung(`${k.bezeichnung} ganz entfernt.`, "echo");
+    } else {
+      cadSetzeKante(ref, erg.reste[0].a, erg.reste[0].b);
+      // Ein Schnitt in der Mitte hinterlässt zwei Reste: der zweite wird
+      // als eigenes Bauteil angelegt, wie es AutoCAD beim Stutzen tut
+      for (let i = 1; i < erg.reste.length; i++) {
+        cadNeueKanteWie(ref, erg.reste[i].a, erg.reste[i].b);
+      }
+      cadMeldung(`${k.bezeichnung} gestutzt – ${erg.reste.length} Reststück`
+        + `${erg.reste.length === 1 ? "" : "e"}.`, "echo");
+    }
+    pruneNodes(); refreshAll(); cadZeichneAuflage();
+  }
+
+  /* ---- Zeiger auf der Zeichenfläche */
+
+  /** Bewegung: Fadenkreuz, Fang, Spur und Vorschau fortschreiben. */
+  function cadZeigerBewegt(ereignis) {
+    const q = cadPunktAusEreignis(ereignis);
+    if (!q) return;
+    cadZeiger = q;
+    const rect = sketch.renderer.domElement.getBoundingClientRect();
+    cadZeigerBild = { x: ereignis.clientX - rect.left, y: ereignis.clientY - rect.top };
+    if (cadFangTreffer) cadZeigerBild = cadNachBild(q);
+    if (cadRahmenStart) {
+      cadRahmen = { x1: cadRahmenStart.x, y1: cadRahmenStart.y,
+        x2: cadZeigerBild.x, y2: cadZeigerBild.y,
+        art: cadZeigerBild.x < cadRahmenStart.x ? "kreuzen" : "fenster" };
+    }
+    cadZeichneAuflage();
+  }
+
+  /**
+   * Ein Klick auf die Zeichenfläche.
+   *
+   * Läuft ein Befehl, bekommt er den Punkt. Sonst wählt der Klick ein
+   * Objekt aus – wie in AutoCAD, wo man auch ohne Befehl wählen kann und
+   * den Befehl danach aufruft.
+   */
+  function cadKlick(ereignis) {
+    const q = cadPunktAusEreignis(ereignis);
+    if (!q) return false;
+    cadZeiger = q;
+    const s = cadSchrittJetzt();
+
+    if (!cadAktiv()) {
+      const o = cadObjekte();
+      const treffer = cadAuswahlPunkt(q, o.kanten, o.punkte, sketch.meterJeBildpunkt() * 10);
+      if (treffer) {
+        cadAuswahlUmschalten({ id: treffer.id, quelle: treffer.quelle }, ereignis.shiftKey);
+        return true;
+      }
+      if (!ereignis.shiftKey && cadLauf.auswahl.length) {
+        cadLauf.auswahl = [];
+        cadZeichneAuflage();
+        return true;
+      }
+      return false;
+    }
+
+    if (s.art === "punkt") { cadWertAnnehmen(q); return true; }
+    if (s.art === "objekt" || s.art === "objektPunkt") {
+      const o = cadObjekte();
+      const treffer = cadAuswahlPunkt(q, o.kanten, o.punkte, sketch.meterJeBildpunkt() * 10);
+      if (!treffer) { cadMeldung("Dort ist kein Objekt.", "fehler"); return true; }
+      const ref = { id: treffer.id, quelle: treffer.quelle };
+      if (cadLauf.id === "stutzen") { cadStutzenDehnen(ref, q, false); return true; }
+      if (cadLauf.id === "dehnen") { cadStutzenDehnen(ref, q, true); return true; }
+      cadWertAnnehmen(s.art === "objektPunkt" ? { ref, punkt: q } : ref);
+      return true;
+    }
+    if (s.art === "auswahl") {
+      const o = cadObjekte();
+      const treffer = cadAuswahlPunkt(q, o.kanten, o.punkte, sketch.meterJeBildpunkt() * 10);
+      if (treffer) {
+        cadAuswahlUmschalten({ id: treffer.id, quelle: treffer.quelle }, true);
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  function cadAuswahlUmschalten(ref, dazu) {
+    const i = cadLauf.auswahl.findIndex((r) => r.id === ref.id && r.quelle === ref.quelle);
+    if (i >= 0) cadLauf.auswahl.splice(i, 1);
+    else if (dazu) cadLauf.auswahl.push(ref);
+    else cadLauf.auswahl = [ref];
+    cadZeichneAuflage();
+    const k = cadKante(ref);
+    cadMeldung(`${cadLauf.auswahl.length} gewählt${k && k.bezeichnung ? ` (${k.bezeichnung})` : ""}.`);
+  }
+
+  /* ---- Auswahlrahmen beim Ziehen mit der linken Taste */
+
+  /**
+   * Fenster und Kreuzen.
+   *
+   * Die Zugrichtung wird am Bildschirm abgelesen – von links nach
+   * rechts ist es ein Fenster, von rechts nach links ein Kreuzen –, die
+   * Prüfung läuft dann in Ebenenkoordinaten. Beides getrennt zu halten
+   * ist nötig, weil die u-Achse der Arbeitsebene je nach Blickrichtung
+   * auch nach links zeigen kann.
+   */
+  (function cadRahmenBedienung() {
+    const el = sketch.renderer.domElement;
+    let start = null;
+
+    el.addEventListener("pointerdown", (ereignis) => {
+      if (ereignis.button !== 0 || ereignis.pointerType === "touch") return;
+      const s = cadSchrittJetzt();
+      const waehlbar = !cadAktiv() || (s && s.art === "auswahl");
+      if (!waehlbar) return;
+      const rect = el.getBoundingClientRect();
+      const roh = sketch.pointOnWorkPlane(ereignis);
+      if (!roh) return;
+      const { ebene } = cadEbeneJetzt();
+      start = {
+        bild: { x: ereignis.clientX - rect.left, y: ereignis.clientY - rect.top },
+        ebene: cad2d(roh, ebene),
+        gezogen: false,
+      };
+    });
+
+    el.addEventListener("pointermove", (ereignis) => {
+      if (!start) return;
+      const rect = el.getBoundingClientRect();
+      const jetzt = { x: ereignis.clientX - rect.left, y: ereignis.clientY - rect.top };
+      if (!start.gezogen && Math.hypot(jetzt.x - start.bild.x, jetzt.y - start.bild.y) > 5) {
+        start.gezogen = true;
+      }
+      if (!start.gezogen) return;
+      cadRahmenStart = start.bild;
+      cadRahmen = { x1: start.bild.x, y1: start.bild.y, x2: jetzt.x, y2: jetzt.y,
+        art: jetzt.x < start.bild.x ? "kreuzen" : "fenster" };
+      cadZeichneAuflage();
+    });
+
+    const beenden = (ereignis) => {
+      if (!start) return;
+      const gezogen = start.gezogen;
+      const anfang = start;
+      start = null;
+      cadRahmenStart = null;
+      cadRahmen = null;
+      if (!gezogen) { cadZeichneAuflage(); return; }
+      const rect = el.getBoundingClientRect();
+      const endeBild = { x: ereignis.clientX - rect.left, y: ereignis.clientY - rect.top };
+      const roh = sketch.pointOnWorkPlane(ereignis);
+      if (!roh) { cadZeichneAuflage(); return; }
+      const { ebene } = cadEbeneJetzt();
+      const kreuzen = endeBild.x < anfang.bild.x;
+      const o = cadObjekte();
+      const erg = cadAuswahlRahmen(anfang.ebene, cad2d(roh, ebene), o.kanten, o.punkte, kreuzen);
+      if (!ereignis.shiftKey) cadLauf.auswahl = [];
+      erg.ids.forEach((ref) => {
+        if (!cadLauf.auswahl.some((r) => r.id === ref.id && r.quelle === ref.quelle)) {
+          cadLauf.auswahl.push(ref);
+        }
+      });
+      cadZeichneAuflage();
+      cadMeldung(`${erg.art === "kreuzen" ? "Kreuzen" : "Fenster"}: `
+        + `${erg.ids.length} getroffen, ${cadLauf.auswahl.length} gewählt.`);
+    };
+
+    el.addEventListener("pointerup", beenden);
+    el.addEventListener("pointercancel", () => { start = null; cadRahmenStart = null;
+      cadRahmen = null; cadZeichneAuflage(); });
+  }());
+
+  /* ---- Befehlszeile */
+
+  const cadEingabeFeld = cadEl("cadEingabe");
+
+  /**
+   * Eine Zeile aus der Befehlszeile verarbeiten.
+   *
+   * Läuft kein Befehl, ist die Eingabe ein Befehlsname. Läuft einer,
+   * ist sie der Wert des laufenden Schrittes – eine Koordinate, eine
+   * Länge, ein Winkel. Genau so arbeitet die Befehlszeile in AutoCAD.
+   */
+  function cadZeileVerarbeiten(roh) {
+    const text = String(roh || "").trim();
+
+    if (!cadAktiv()) {
+      if (!text) {
+        // Enter wiederholt den letzten Befehl
+        if (cadLetzterBefehl) cadBefehlStart(cadLetzterBefehl);
+        return;
+      }
+      if (text === "?") { cadHilfeZeigen(); return; }
+      const b = cadBefehlFinden(text);
+      if (!b) {
+        cadMeldung(`„${text}“ ist kein Befehl. „?“ zeigt alle.`, "fehler");
+        return;
+      }
+      cadBefehlStart(b.id);
+      return;
+    }
+
+    const s = cadSchrittJetzt();
+    if (!text) {
+      if (cadEnterImSchritt()) return;
+      if (s && s.standard !== undefined) { cadWertAnnehmen(s.standard); return; }
+      cadAbbruch();
+      return;
+    }
+
+    if (s.art === "punkt") {
+      const richtung = cadSpurInfo ? cadSpurInfo.winkel
+        : (cadLauf.basis && cadZeiger ? cadWinkel(cadLauf.basis, cadZeiger) : null);
+      const p = cadEingabePunkt(text, cadLauf.basis, richtung);
+      if (!p || p.fehler) {
+        cadMeldung(p && p.fehler ? p.fehler : `„${text}“ ist kein Punkt.`, "fehler");
+        return;
+      }
+      cadWertAnnehmen({ u: p.u, v: p.v });
+      return;
+    }
+    if (s.art === "zahl" || s.art === "winkel") {
+      const z = cadEingabeZahl(text);
+      if (z === null) { cadMeldung(`„${text}“ ist keine Zahl.`, "fehler"); return; }
+      cadWertAnnehmen(z);
+      return;
+    }
+    if (s.art === "wahl") {
+      const t = text.toLowerCase();
+      const treffer = s.werte.find(([w]) => w.indexOf(t) === 0 || t.indexOf(w) === 0);
+      if (!treffer) {
+        cadMeldung(`Möglich: ${s.werte.map(([, n]) => n).join(", ")}.`, "fehler");
+        return;
+      }
+      cadWertAnnehmen(treffer[0]);
+      return;
+    }
+    if (s.art === "auswahl") {
+      if (text.toLowerCase() === "alle" || text.toLowerCase() === "all") {
+        const o = cadObjekte();
+        cadLauf.auswahl = o.kanten.map((k) => ({ id: k.id, quelle: k.quelle }))
+          .concat(o.punkte.map((p) => ({ id: p.id, quelle: p.quelle })));
+        cadMeldung(`Alle ${cadLauf.auswahl.length} Objekte der Arbeitsebene gewählt.`);
+        cadZeichneAuflage();
+        return;
+      }
+      cadMeldung("Objekte auf der Zeichenfläche wählen, dann Enter. „alle“ wählt alles.", null);
+      return;
+    }
+    cadMeldung("Diese Eingabe passt hier nicht.", "fehler");
+  }
+
+  /** Enter bei einem Auswahlschritt schließt die Auswahl ab. */
+  function cadAuswahlFertig() {
+    const s = cadSchrittJetzt();
+    if (!s || s.art !== "auswahl") return false;
+    if (!cadLauf.auswahl.length) {
+      cadMeldung("Nichts gewählt – Befehl abgebrochen.", "fehler");
+      cadBefehlEnde(true);
+      return true;
+    }
+    cadLauf.schritt += 1;
+    if (cadLauf.schritt >= cadLauf.befehl.schritte.length) cadAusfuehren();
+    else cadSchrittFragen();
+    return true;
+  }
+
+  cadEingabeFeld.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      const text = cadEingabeFeld.value;
+      cadEingabeFeld.value = "";
+      const s = cadSchrittJetzt();
+      if (!text.trim() && s && s.art === "auswahl" && cadAuswahlFertig()) return;
+      cadZeileVerarbeiten(text);
+      return;
+    }
+    if (e.key === "Escape") { e.preventDefault(); cadEingabeFeld.value = ""; cadAbbruch(); return; }
+    if (e.key === " " && !cadEingabeFeld.value.trim() && !cadAktiv()) {
+      // Leertaste wiederholt den letzten Befehl, wie gewohnt
+      e.preventDefault();
+      if (cadLetzterBefehl) cadBefehlStart(cadLetzterBefehl);
+    }
+  });
+
+  function cadHilfeZeigen() {
+    const nachGruppe = { zeichnen: [], aendern: [], messen: [], sonstiges: [] };
+    Object.keys(CAD_BEFEHLE).forEach((id) => {
+      const b = CAD_BEFEHLE[id];
+      (nachGruppe[b.gruppe] || nachGruppe.sonstiges).push(
+        `${b.kurz.slice(0, 2).join(" / ").toUpperCase()} – ${b.name}`);
+    });
+    const titel = { zeichnen: "Zeichnen", aendern: "Ändern", messen: "Messen",
+      sonstiges: "Sonstiges" };
+    Object.keys(nachGruppe).forEach((g) => {
+      if (!nachGruppe[g].length) return;
+      cadMeldung(`${titel[g]}: ${nachGruppe[g].join("  ·  ")}`, "echo");
+    });
+    cadMeldung("Punkte: 3;4 absolut · @3;4 relativ · @5<45 polar · 5 nur Länge "
+      + "(Richtung vom Zeiger). Komma ist Dezimaltrennzeichen.", "echo");
+  }
+
+  cadEl("cadHilfe").addEventListener("click", () => {
+    cadHilfeZeigen();
+    cadEingabeFeld.focus();
+  });
+
+  /* ---- Statusleiste */
+
+  function cadSchalterZeigen() {
+    Object.keys(cadSchalter).forEach((k) => {
+      const el = cadEl(`cad${k.charAt(0).toUpperCase()}${k.slice(1)}`);
+      if (el) el.classList.toggle("active", !!cadSchalter[k]);
+    });
+    if (typeof sketch.rasterZeigen === "function") sketch.rasterZeigen(cadSchalter.raster);
+  }
+
+  function cadSchalterUm(name) {
+    cadSchalter[name] = !cadSchalter[name];
+    // Ortho und Polar schließen sich aus, wie in AutoCAD
+    if (name === "ortho" && cadSchalter.ortho) cadSchalter.polar = false;
+    if (name === "polar" && cadSchalter.polar) cadSchalter.ortho = false;
+    cadSchalterZeigen();
+    cadZeichneAuflage();
+    const an = cadSchalter[name] ? "ein" : "aus";
+    cadMeldung(`${name.toUpperCase()} ${an}.`);
+  }
+
+  cadEl("cadStatusleiste").addEventListener("click", (e) => {
+    const s = e.target.closest("[data-schalter]");
+    if (s) { cadSchalterUm(s.dataset.schalter); return; }
+    if (e.target.id === "cadOfangWahl") {
+      const liste = cadEl("cadOfangListe");
+      liste.hidden = !liste.hidden;
+      if (!liste.hidden) cadOfangListeBauen();
+    }
+  });
+
+  function cadOfangListeBauen() {
+    const liste = cadEl("cadOfangListe");
+    liste.innerHTML = Object.keys(CAD_FANGARTEN)
+      .filter((k) => k !== "raster")
+      .map((k) => `<label><input type="checkbox" data-ofang="${k}"`
+        + `${cadOfangArten[k] ? " checked" : ""}> ${CAD_FANGARTEN[k].name}`
+        + ` <span class="layer-note">${CAD_FANGARTEN[k].kurz}</span></label>`).join("");
+  }
+
+  cadEl("cadOfangListe").addEventListener("change", (e) => {
+    const k = e.target.dataset.ofang;
+    if (!k) return;
+    cadOfangArten[k] = e.target.checked;
+    cadMeldung(`Objektfang ${CAD_FANGARTEN[k].name} ${e.target.checked ? "ein" : "aus"}.`);
+  });
+
+  cadEl("cadPolarSchritt").addEventListener("change", () => {
+    if (!cadSchalter.polar) cadSchalterUm("polar");
+  });
+
+  /* ---- Tastenkürzel wie im Zeichenprogramm */
+
+  window.addEventListener("keydown", (e) => {
+    const imFeld = e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA"
+      || e.target.tagName === "SELECT";
+    if (e.key === "F3") { e.preventDefault(); cadSchalterUm("ofang"); return; }
+    if (e.key === "F7") { e.preventDefault(); cadSchalterUm("raster"); return; }
+    if (e.key === "F8") { e.preventDefault(); cadSchalterUm("ortho"); return; }
+    if (e.key === "F9") { e.preventDefault(); cadSchalterUm("fang"); return; }
+    if (e.key === "F10") { e.preventDefault(); cadSchalterUm("polar"); return; }
+    if (e.key === "F12") { e.preventDefault(); cadSchalterUm("dyn"); return; }
+    if (e.key === "Escape" && cadAktiv()) { cadAbbruch(); return; }
+    if (imFeld) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      e.preventDefault(); cadZurueck(); return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+      e.preventDefault(); cadWieder(); return;
+    }
+    if (e.key === "Delete" && cadLauf.auswahl.length && !cadAktiv()) {
+      e.preventDefault();
+      cadMerken();
+      const n = cadLoescheAuswahl();
+      pruneNodes(); refreshAll(); cadZeichneAuflage();
+      cadMeldung(`${n} Objekte gelöscht.`, "echo");
+      return;
+    }
+    /* Buchstaben springen in die Befehlszeile – wie in AutoCAD. Ziffern
+       und die Zeichen der Punktschreibweise ebenso, aber nur während
+       eines Befehls: sonst würde jede Zahl, die man irgendwo eingibt,
+       hier landen. */
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (/^[a-zA-ZäöüÄÖÜ?]$/.test(e.key)) { cadEingabeFeld.focus(); return; }
+    if (cadAktiv() && /^[0-9@<.,;-]$/.test(e.key)) cadEingabeFeld.focus();
+  });
+
+  /* ---- Anbindung an die Zeichenfläche */
+
+  sketch.options.onHover = (ereignis) => {
+    cadZeigerBewegt(ereignis);
+    updatePreview(ereignis);
+  };
+
+  sketch.renderer.domElement.addEventListener("pointerleave", () => {
+    cadZeiger = null;
+    cadZeigerBild = null;
+    cadFangTreffer = null;
+    cadSpurInfo = null;
+    cadZeichneAuflage();
+  });
+
+  /** Vom Zeichenfenster gemeldeter Klick. */
+  function cadVerarbeiteKlick(ereignis) {
+    return cadKlick(ereignis);
+  }
+
+  cadSchalterZeigen();
+  cadOfangListeBauen();
+  cadMeldung("Befehlszeile bereit. „?“ zeigt alle Befehle. "
+    + "L Linie · V Verschieben · KO Kopieren · ST Stutzen · LÖ Löschen.", "echo");
 
   /* ============================== Geländemodell (DGM) */
 

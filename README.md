@@ -104,6 +104,8 @@ js/
   facadeplan.js           Fassadenblatt: Ansicht, Horizontal- und Vertikalschnitt
   vscript.js              Visuelles Skripten: Knoten, Auswertung, Formelrechner
   vscriptview.js          Zeichenfläche des Graphen und Vorschau der Geometrie
+  cad.js                  CAD-Kern: Objektfang, Spuren, Eingabe, Befehle, Ändern
+  cadview.js              Fangmarken, Spuren, Fadenkreuz und Auswahlrahmen am Bildschirm
 python/                   Bewehrung und Herstellungsunterlagen (46 Prüfungen)
 desktop/                  Windows-Anwendung (Electron) – siehe desktop/README.md
 tools/
@@ -112,6 +114,95 @@ tools/
   icons.py                erzeugt die App-Symbole und icon.ico
   wine-rcedit64.sh        Behelf für den Windows-Bau auf Linux
 ```
+
+## Zeichnen wie im CAD
+
+Die Skizze ist keine Klickfläche mehr, sondern eine **Zeichenfläche mit
+Befehlszeile** – die Bedienung, die man aus AutoCAD kennt. Drei Dinge
+unterscheiden ein Zeichenprogramm vom bloßen Anklicken: man trifft genau, man
+kann jedes Maß eintippen statt zu zielen, und man ändert Vorhandenes, statt es
+neu zu zeichnen.
+
+### Objektfang
+
+| Marke | Fang | Rang |
+|---|---|---|
+| Quadrat | **Endpunkt** | höchster |
+| Dreieck | **Mittelpunkt** | |
+| Kreuz | **Schnittpunkt** | |
+| Kreis | **Zentrum** | |
+| Winkel | **Lot** (vom zuletzt gesetzten Punkt) | |
+| Raute | **Viertelpunkt** | |
+| Sanduhr | **Nächster** | niedrigster |
+
+Liegen mehrere Fangpunkte im Umkreis, gewinnt der höhere Rang – ein Endpunkt
+geht vor einem Lot, ein Lot vor „Nächster". Der Umkreis gilt in **Bildpunkten**,
+nicht in Metern: der Fang reicht bei jedem Zoom gleich weit. Welche Fangarten
+gelten, steht hinter **OFANG → wählen…**.
+
+Der **Fang auf das Raster** (Schalter FANG) ist kein Objektfang: er zieht den
+Zeiger immer auf die nächste Rasterstelle, nicht nur im Umkreis – wie in
+AutoCAD. Jeder Objektfang geht ihm vor.
+
+### Spuren und Eingabe
+
+**ORTHO** lässt nur 0° und 90° zu, **POLAR** jeden Vielfachen des eingestellten
+Schritts; die Spurlinie läuft über die ganze Fläche, Länge und Winkel stehen am
+Zeiger (Schalter **DYN**). Punkte lassen sich eintippen:
+
+| Eingabe | Bedeutung |
+|---|---|
+| `12,5 8` oder `12,5; 8` | absolute Koordinaten |
+| `@3;4` | relativ zum letzten Punkt |
+| `@5<45` oder `5<45` | relativ, polar: Länge und Winkel |
+| `5` | nur Länge – die Richtung kommt vom Zeiger oder der Spur |
+
+**Das Komma ist Dezimaltrennzeichen**, wie überall in diesem Programm: `3,4` ist
+drei Komma vier. Koordinaten werden mit **Semikolon oder Leerzeichen** getrennt,
+wie in der deutschen Tabellenkalkulation. Wer aus AutoCAD `3,4` für zwei
+Koordinaten gewohnt ist, bekommt einen Hinweis statt eines stillen Fehlschlags.
+
+### Befehle
+
+Deutsche Namen mit den gewohnten Kürzeln – englische Kürzel gehen ebenso, wer
+`L`, `M`, `CP`, `TR`, `O`, `F` gewohnt ist, muss nicht umlernen. `?` zeigt alle.
+
+| | Befehl | Kürzel |
+|---|---|---|
+| Zeichnen | Linie · Rechteck · Polygon | `L` · `RE` · `POL` |
+| Ändern | Verschieben · Kopieren · Drehen · Spiegeln | `V`/`M` · `KO`/`CP` · `DH`/`RO` · `SP`/`MI` |
+| | Versetzen · Stutzen · Dehnen · Ecke | `VT`/`O` · `ST`/`TR` · `DE`/`EX` · `EC`/`F` |
+| | Reihe · Löschen | `AR` · `LÖ`/`E` |
+| Messen | Messen · Fläche | `ME`/`DI` · `FL` |
+| Sonstiges | Zurück · Wiederherstellen · Zoom Grenzen | `Z`/`U` · `W` · `ZG` |
+
+**Linie, Rechteck und Polygon zeichnen das, was der Zeichenmodus eingestellt
+hat**: im Modus *Stab* einen Stahlstab, im Modus *Bauteil* eine Wand, im Modus
+*Betonteil* ein Betonbauteil. Der Befehl kennt die Bauteilarten nicht selbst.
+
+### Auswählen
+
+Anklicken wählt ein Objekt, Umschalt nimmt dazu. Ein Rahmen **von links nach
+rechts** ist ein **Fenster** (blau, nur was ganz darin liegt), **von rechts nach
+links** ein **Kreuzen** (grün gestrichelt, alles Berührte) – die Zugrichtung
+wird am Bildschirm abgelesen, nicht in der Zeichnung. `alle` in der Befehlszeile
+wählt alles der Arbeitsebene. Wer erst wählt und dann den Befehl aufruft, wird
+nicht noch einmal gefragt; nach einem fertigen Befehl wird die Auswahl
+aufgehoben.
+
+### Tasten
+
+`F3` Objektfang · `F7` Raster · `F8` Ortho · `F9` Fang · `F10` Polar ·
+`F12` dynamische Eingabe · `Esc` bricht ab · `Enter` oder `Leertaste` wiederholt
+den letzten Befehl · `Entf` löscht die Auswahl · `Strg+Z` / `Strg+Y` nehmen
+zurück und stellen wieder her. Ein Buchstabe springt in die Befehlszeile.
+
+**Nicht enthalten**: Bögen, Kreise und Splines als Zeichenobjekte – das Modell
+dieser Anwendung kennt nur gerade Bauteile; deshalb bildet „Ecke" den
+Schnittpunkt (Halbmesser null) und keinen Rundungsbogen. Ebenso fehlen
+Schraffuren, Blöcke, externe Referenzen, Layoutbereiche, Griffe zum Ziehen
+einzelner Endpunkte und das Lesen und Schreiben von DWG – ausgegeben wird
+**DXF R12**, das jedes CAD liest.
 
 ## Anschlüsse
 

@@ -78,6 +78,11 @@ class Scene3D {
     this.setWorkPlane("XY", 0);
   }
 
+  /** Bodenraster ein- oder ausschalten (Schalter RASTER der Statusleiste). */
+  rasterZeigen(an) {
+    if (this.grid) this.grid.visible = !!an;
+  }
+
   /** Arbeitsebene festlegen: XY (Ansicht), XZ (Grundriss) oder ZY (Seitenansicht). */
   setWorkPlane(axis, offset) {
     this.workPlane = { axis, offset: offset || 0 };
@@ -113,6 +118,49 @@ class Scene3D {
     const plane = new THREE.Plane(normal, -offset);
     const hit = new THREE.Vector3();
     return this.raycaster.ray.intersectPlane(plane, hit) ? hit : null;
+  }
+
+  /**
+   * Punkt im Raum auf Bildpunkte der Zeichenfläche abbilden.
+   *
+   * Das braucht die CAD-Auflage: Fangmarken, Spurlinien und das
+   * Auswahlfenster werden in Bildpunkten gezeichnet, damit sie bei
+   * jedem Zoom gleich groß bleiben – so macht es jedes
+   * Zeichenprogramm.
+   *
+   * @returns {{x:number,y:number,hinten:boolean}}
+   */
+  toScreen(punkt) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const v = new THREE.Vector3(punkt.x || 0, punkt.y || 0, punkt.z || 0).project(this.camera);
+    return {
+      x: (v.x * 0.5 + 0.5) * rect.width,
+      y: (-v.y * 0.5 + 0.5) * rect.height,
+      hinten: v.z > 1,
+    };
+  }
+
+  /** Maße der Zeichenfläche in Bildpunkten. */
+  screenGroesse() {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    return { breite: rect.width, hoehe: rect.height };
+  }
+
+  /**
+   * Wie viele Meter ein Bildpunkt in der Arbeitsebene ungefähr misst.
+   *
+   * Damit wird der Fangumkreis in Metern aus einem Umkreis in
+   * Bildpunkten bestimmt: der Fang soll am Bildschirm immer gleich weit
+   * reichen, nicht in der Zeichnung.
+   */
+  meterJeBildpunkt() {
+    const mitte = this.view.target;
+    const a = this.toScreen({ x: mitte.x, y: mitte.y, z: mitte.z });
+    const richtung = this.workPlane.axis === "ZY" ? { x: 0, y: 0, z: 1 } : { x: 1, y: 0, z: 0 };
+    const b = this.toScreen({ x: mitte.x + richtung.x, y: mitte.y + richtung.y,
+      z: mitte.z + richtung.z });
+    const d = Math.hypot(b.x - a.x, b.y - a.y);
+    return d > 0.001 ? 1 / d : 0.01;
   }
 
   /** Nächstgelegener vorhandener Knoten im Bildschirmumkreis, sonst null. */

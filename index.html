@@ -784,7 +784,42 @@
     <div class="canvas-wrap" id="sketchView">
       <div class="hint" id="hintBox"></div>
       <div class="scale-info" id="scaleInfo"></div>
+      <div class="cad-overlay" id="cadOverlay"></div>
     </div>
+
+    <!-- Statusleiste und Befehlszeile: die Bedienung eines Zeichenprogramms -->
+    <div class="cad-statusleiste" id="cadStatusleiste">
+      <button class="cad-schalter" id="cadFang" data-schalter="fang"
+              title="Fang: der Zeiger rastet auf dem Raster ein (F9)">FANG</button>
+      <button class="cad-schalter active" id="cadRaster" data-schalter="raster"
+              title="Raster anzeigen (F7)">RASTER</button>
+      <button class="cad-schalter" id="cadOrtho" data-schalter="ortho"
+              title="Ortho: nur waagerecht und senkrecht (F8)">ORTHO</button>
+      <button class="cad-schalter" id="cadPolar" data-schalter="polar"
+              title="Polarspur in festem Winkelschritt (F10)">POLAR</button>
+      <button class="cad-schalter active" id="cadOfang" data-schalter="ofang"
+              title="Objektfang: Endpunkt, Mitte, Schnittpunkt, Zentrum, Lot (F3)">OFANG</button>
+      <button class="cad-schalter active" id="cadDyn" data-schalter="dyn"
+              title="Dynamische Eingabe: Länge und Winkel am Zeiger (F12)">DYN</button>
+      <label class="cad-feld" title="Winkelschritt der Polarspur">POLAR
+        <select id="cadPolarSchritt">
+          <option value="5">5°</option><option value="10">10°</option>
+          <option value="15">15°</option><option value="22.5">22,5°</option>
+          <option value="30">30°</option><option value="45" selected>45°</option>
+          <option value="90">90°</option>
+        </select></label>
+      <label class="cad-feld" title="Welche Objektfangarten gelten">OFANG
+        <button class="cad-schalter klein" id="cadOfangWahl">wählen…</button></label>
+      <span class="cad-koordinaten" id="cadKoordinaten">0,000 / 0,000</span>
+    </div>
+    <div class="cad-ofangliste" id="cadOfangListe" hidden></div>
+    <div class="cad-befehlszeile">
+      <span class="cad-prompt" id="cadPrompt">Befehl:</span>
+      <input type="text" id="cadEingabe" autocomplete="off" spellcheck="false"
+             placeholder="Befehl oder Punkt – L Linie · V Verschieben · KO Kopieren · ST Stutzen · ? Liste">
+      <button class="cad-schalter klein" id="cadHilfe" title="Alle Befehle zeigen">?</button>
+    </div>
+    <div class="cad-verlauf" id="cadVerlauf"></div>
     <div class="status-box info" id="statusBox" hidden></div>
   </div>
 
@@ -3084,6 +3119,8 @@
   <script src="js/facadeplan.js"></script>
   <script src="js/vscript.js"></script>
   <script src="js/vscriptview.js"></script>
+  <script src="js/cad.js"></script>
+  <script src="js/cadview.js"></script>
 <script src="js/profile-geometry.js"></script>
 <script src="js/calculator.js"></script>
 <script src="js/truss-solver.js"></script>
