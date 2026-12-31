@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   iphone:
-    runs-on: macos-15
+    runs-on: macos-15-intel # separate pool, the arm64 one had no free machines
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
