@@ -1,7 +1,7 @@
 "use strict";
 // OS Web (PWA): runs in Safari and from the iPhone home screen. All data stays on this device.
 
-const APP_VERSION = "2026.12.31-2";
+const APP_VERSION = "2026.12.31-3";
 const INTRO_VERSION = 3; // raise to show the introduction again
 
 // ---------------------------------------------------------------------------
@@ -2017,10 +2017,10 @@ function callSheet({ k = null, c = null, audioOnly = false }) {
     <div class="seg" role="group" aria-label="Art des Anrufs"><button data-kind="video" class="${audioOnly ? "" : "on"}">Video</button><button data-kind="audio" class="${audioOnly ? "on" : ""}">Nur Ton</button></div>
     <div class="step"><i>1</i><b>Link senden</b></div>
     <div class="group">${ways.join("")}<button class="btn-row line" data-send="share">${icon("share")}<span>Anders teilen oder kopieren</span></button></div>
-    <details class="more-fields"><summary>Für später planen</summary>
+    <details class="more-fields" id="plan"><summary>Für später planen</summary>
       <div class="group"><div class="field"><label for="plan-when">Termin</label><input type="datetime-local" id="plan-when"></div>
       <button class="btn-row line" id="plan-cal">${icon("calendar")}<span>In meinen Kalender eintragen</span></button></div>
-      <p class="muted">Erst den Termin wählen, dann oben den Link senden.</p></details>
+      <p class="muted">Termin wählen, dann oben den Link senden.</p></details>
     <div class="step"><i>2</i><b>Anruf starten</b></div>
     <a class="primary" id="call-go" target="_blank" rel="noopener" href="${esc(joinURL(url, audioOnly))}">${audioOnly ? "Anruf starten" : "Videoanruf starten"}</a>
     <p class="muted">Kamera und Mikrofon erlauben, dann „Konferenz beitreten“ tippen.</p>
@@ -2044,6 +2044,12 @@ function callSheet({ k = null, c = null, audioOnly = false }) {
       if (!when) return toast("Bitte zuerst den Termin wählen.");
       addToCalendar({ title: `${audioOnly ? "Telefongespräch" : "Videogespräch"} ${title}`, start: when, duration_minutes: 30, location: url, conversation_id: c ? convID(c) : "" });
     }
+  });
+  // Opening the plan proposes tomorrow at 9, closing it means "now" again.
+  $("#plan", sheet).addEventListener("toggle", (e) => {
+    const d = new Date(Date.now() + 86400e3), two = (n) => String(n).padStart(2, "0");
+    when = e.target.open ? $("#plan-when", sheet).value || `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}T09:00` : "";
+    if (when) $("#plan-when", sheet).value = when;
   });
   $("#plan-when", sheet).addEventListener("change", (e) => { when = e.target.value; });
   async function sendLink(way) {
@@ -2899,16 +2905,19 @@ function renderTasks() {
     <div class="header">
       <div class="header-row"><h1>Aufgaben</h1><button class="head-btn" id="btn-brief">${icon("sparkles")}<span>Briefing</span></button></div>
       <form id="task-form" class="task-form"><input id="task-input" class="search" placeholder="Neue Aufgabe" enterkeyhint="done" aria-label="Neue Aufgabe">
-        <input id="task-due" class="search due" type="date" aria-label="Fällig am"><button class="primary small" aria-label="Aufgabe hinzufügen">${icon("plus")}</button></form>
+        <label class="due">${icon("calendar", "sm")}<span id="due-text">Datum</span><input id="task-due" type="date" aria-label="Fällig am"></label><button class="primary small" aria-label="Aufgabe hinzufügen">${icon("plus")}</button></form>
     </div>
     <div class="scroll"><div id="brief"></div><div id="tasks"></div></div>`;
+  // Safari shows an empty date field as a blank box, so the label carries the text.
+  const showDue = () => { $("#due-text").textContent = $("#task-due").value ? formatStart($("#task-due").value) : "Datum"; };
+  $("#task-due").addEventListener("input", showDue);
   $("#btn-brief").addEventListener("click", () => (hasKey() ? loadBriefing() : briefingWithKI()));
   $("#task-form").addEventListener("submit", (e) => {
     e.preventDefault();
     const text = $("#task-input").value.trim();
     if (!text) return toast("Bitte zuerst die Aufgabe eintippen.");
     addTask({ text, due: $("#task-due").value });
-    $("#task-input").value = ""; $("#task-due").value = "";
+    $("#task-input").value = ""; $("#task-due").value = ""; showDue();
     fillTasks();
   });
   $("#brief").addEventListener("click", (e) => {

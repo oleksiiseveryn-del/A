@@ -308,7 +308,8 @@ body.kb .sheet { max-height: 98%; }
 /* Tasks and briefing */
 .task-form { display: flex; gap: 8px; }
 .task-form .search { flex: 1; min-width: 0; }
-.task-form .due { flex: none; width: 132px; padding: 8px 10px; }
+.due { position: relative; flex: none; display: flex; align-items: center; gap: 6px; min-height: 42px; margin-top: 8px; padding: 0 12px; border-radius: 10px; background: var(--bg); color: var(--accent); font-size: 15px; white-space: nowrap; }
+.due input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; border: 0; }
 .task { display: flex; align-items: flex-start; gap: 4px; padding: 4px 6px; background: var(--card); border-bottom: 1px solid var(--border); }
 .task.done .task-main > div:first-child { text-decoration: line-through; color: var(--muted); }
 .check { flex: none; width: 44px; height: 44px; display: grid; place-items: center; position: relative; color: #fff; }
@@ -344,6 +345,6 @@ body.kb .sheet { max-height: 98%; }
 @media (max-width: 359px) {
   .header h1 { font-size: 23px; }
   .head-btn { padding: 0 9px; font-size: 14px; gap: 4px; }
-  .task-form .due { width: 104px; }
+  .due { padding: 0 8px; font-size: 14px; }
   .field label { width: 84px; }
 }

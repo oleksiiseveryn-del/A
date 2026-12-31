@@ -148,6 +148,10 @@ test("Videoanruf: gleicher Raum für beide, Notiz und Anrufliste", async () => {
   assert.ok(href.startsWith(room + "#"), href);
   assert.match(href, /startWithVideoMuted=false&userInfo\.displayName=%22Oleksii%20Severyn/);
   await snap(page, "08-videoanruf");
+  await page.click("#plan summary");
+  await page.waitForFunction(() => document.querySelector("#plan-when").value.endsWith("T09:00"));
+  await page.click("[data-send=sms]");
+  assert.match(decodeURIComponent(await opened(page)), /Einladung zum Videogespräch .* 09:00 Uhr/);
   const [popup] = await Promise.all([page.context().waitForEvent("page"), page.click("#call-go")]);
   await popup.close();
   assert.equal((await stored(page, "calls"))[0].kind, "video");
@@ -271,7 +275,9 @@ test("Aufgaben, Termin und Tagesbriefing", async () => {
   await tab(page, "tasks");
   await page.fill("#task-input", "Gerüst abmelden");
   await page.fill("#task-due", "2026-01-05");
+  assert.equal(await page.textContent("#due-text"), "Mo., 05.01.");
   await page.press("#task-input", "Enter");
+  assert.equal(await page.textContent("#due-text"), "Datum");
   await page.click("[data-cal]");
   assert.match(await page.getAttribute(".sheet a", "href"), /dates=20260105%2F20260106/);
   await page.click("[data-close]");

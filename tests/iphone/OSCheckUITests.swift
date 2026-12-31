@@ -25,9 +25,11 @@ final class OSCheckUITests: XCTestCase {
         safari.open(address)
         let share = safari.buttons["ShareButton"].firstMatch
         XCTAssertTrue(share.waitForExistence(timeout: 30))
+        _ = safari.webViews.buttons["Weiter"].firstMatch.waitForExistence(timeout: 60)
         share.tap()
         let add = safari.descendants(matching: .any).matching(NSPredicate(format: "label == 'Add to Home Screen'")).firstMatch
-        for _ in 0..<5 where !(add.waitForExistence(timeout: 3) && add.isHittable) { safari.swipeUp() }
+        for _ in 0..<2 where !add.waitForExistence(timeout: 40) { shot("home-0-ohne-menue"); share.tap() }
+        for _ in 0..<5 where !add.isHittable { safari.swipeUp(); sleep(1) }
         shot("home-0-teilen")
         add.tap()
         let confirm = safari.buttons["Add"].firstMatch
@@ -98,6 +100,13 @@ final class OSCheckUITests: XCTestCase {
         }
         XCTAssertTrue(messages.wait(for: .runningForeground, timeout: 15), "Nachrichten öffnet sich nicht")
         sleep(12) // first start of Messages
+        // Messages introduces itself on its first start.
+        for _ in 0..<5 {
+            let next = messages.buttons.matching(NSPredicate(format: "label IN {'OK', 'Continue', 'Not Now'}")).firstMatch
+            guard next.waitForExistence(timeout: 4) else { break }
+            next.tap()
+            sleep(1)
+        }
         shot(name + "-5-nachrichten")
         let text = messages.descendants(matching: .any).matching(NSPredicate(format: "value CONTAINS 'Hallo aus OS' OR label CONTAINS 'Hallo aus OS'")).firstMatch
         print("PRÜFUNG \(name): Text in Nachrichten \(text.waitForExistence(timeout: 10))")
