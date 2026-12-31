@@ -23,8 +23,16 @@ const check = (name, ok, detail = "") => { console.log((ok ? "ok      " : "FEHLE
 
 (async () => {
   fs.mkdirSync(out, { recursive: true });
-  const { sessionId } = await wd("POST", "/session", { capabilities: { alwaysMatch: { browserName: "safari", platformName: "iOS", "safari:useSimulator": true, "safari:deviceUDID": udid } } });
-  session = sessionId;
+  shot("0-safari");
+  for (let attempt = 1; !session; attempt++) {
+    try {
+      session = (await wd("POST", "/session", { capabilities: { alwaysMatch: { browserName: "safari", platformName: "iOS", "safari:useSimulator": true, "safari:deviceUDID": udid } } })).sessionId;
+    } catch (error) {
+      if (attempt === 5) throw error;
+      console.log(`Versuch ${attempt}: ${error.message.slice(0, 160)}`);
+      await wait(10000);
+    }
+  }
   await wd("POST", "/url", { url: app });
   await wait(2500);
   await js("window.errors = []; window.addEventListener('error', (e) => errors.push(e.message))");
