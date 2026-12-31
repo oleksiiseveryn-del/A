@@ -6667,7 +6667,9 @@
   function cadZeichneAuflage() {
     const ziel = cadEl("cadOverlay");
     if (!ziel) return;
-    if (!cadAktiv() && !cadZeiger && !cadLauf.auswahl.length) { ziel.innerHTML = ""; return; }
+    if (!cadAktiv() && !cadGriffAktiv() && !cadZeiger && !cadLauf.auswahl.length) {
+      ziel.innerHTML = ""; return;
+    }
     const groesse = sketch.screenGroesse();
     const zeigerBild = cadZeigerBild;
     const basisBild = cadLauf.basis ? cadNachBild(cadLauf.basis) : null;
@@ -6681,26 +6683,18 @@
       const k = cadKante(ref);
       return k && k.a ? kanteBild(k) : null;
     }).filter(Boolean);
-    const griffe = [];
-    cadLauf.auswahl.forEach((ref) => {
-      const k = cadKante(ref);
-      if (!k) return;
-      if (k.a) {
-        [k.a, k.b, { u: (k.a.u + k.b.u) / 2, v: (k.a.v + k.b.v) / 2 }].forEach((p) => {
-          const b = cadNachBild(p);
-          griffe.push({ x: b.x, y: b.y });
-        });
-      } else {
-        const b = cadNachBild(k);
-        griffe.push({ x: b.x, y: b.y });
-      }
+    const griffe = cadGriffe.map((gr, i) => {
+      const b = cadNachBild(gr);
+      return { x: b.x, y: b.y,
+        gewaehlt: (cadGriffHeiss && cadGriffHeiss.index === i) || cadGriffUeber === i };
     });
 
     const vorschau = cadVorschauLinien().map(kanteBild);
 
     let masstext = null;
-    if (cadSchalter.dyn && cadZeiger && cadAktiv()) {
+    if (cadSchalter.dyn && cadZeiger && (cadAktiv() || cadGriffAktiv())) {
       masstext = cadDynText(cadLauf.basis, cadZeiger, cadFangTreffer);
+      if (cadGriffAktiv()) masstext = [CAD_GRIFF_MODI[cadGriffModus].name].concat(masstext);
     }
 
     ziel.innerHTML = cadOverlaySVG({
@@ -6710,7 +6704,7 @@
         ? Object.assign({}, cadNachBild(cadFangTreffer),
           { marke: cadFangTreffer.marke, name: cadFangTreffer.name }) : null,
       basis: basisBild,
-      gummiband: !!(cadLauf.basis && zeigerBild && cadBrauchtPunkt()),
+      gummiband: !!(cadLauf.basis && zeigerBild && (cadBrauchtPunkt() || cadGriffAktiv())),
       spur: cadSpurInfo,
       rahmen: cadRahmen,
       griffe, hervor, vorschau, masstext,
@@ -6727,8 +6721,11 @@
     }
   }
 
-  /** Vorschau der Änderung, solange der Befehl läuft. */
+  /** Vorschau der Änderung, solange ein Befehl läuft oder ein Griff hängt. */
   function cadVorschauLinien() {
+    if (cadGriffAktiv() && cadZeiger) {
+      return cadGriffErgebnis(cadZeiger).filter((e) => e.kante).map((e) => e.kante);
+    }
     if (!cadAktiv() || !cadZeiger || !cadLauf.basis) return [];
     const id = cadLauf.id;
     const versatz = { u: cadZeiger.u - cadLauf.basis.u, v: cadZeiger.v - cadLauf.basis.v };
@@ -6809,6 +6806,7 @@
     cadRedoStapel.push(cadSchnappschuss());
     cadSchnappschussZurueck(cadUndoStapel.pop());
     cadLauf.auswahl = [];
+    cadGriffe = [];
     refreshAll();
     cadZeichneAuflage();
     cadMeldung("Zurückgenommen.");
@@ -6819,6 +6817,7 @@
     cadUndoStapel.push(cadSchnappschuss());
     cadSchnappschussZurueck(cadRedoStapel.pop());
     cadLauf.auswahl = [];
+    cadGriffe = [];
     refreshAll();
     cadZeichneAuflage();
     cadMeldung("Wiederhergestellt.");
@@ -6878,6 +6877,8 @@
        und fragte gar nicht erst – das überrascht. Wer vorher wählt und
        danach den Befehl aufruft, wird weiterhin nicht nochmal gefragt. */
     cadLauf.auswahl = [];
+    cadGriffe = [];
+    cadGriffUeber = null;
     cadRahmen = null;
     cadRahmenStart = null;
     cadSpurInfo = null;
@@ -6888,9 +6889,15 @@
   }
 
   function cadAbbruch() {
+    if (cadGriffAktiv()) {
+      cadGriffLoslassen();
+      cadMeldung("Griffzug abgebrochen.", "fehler");
+      return;
+    }
     if (!cadAktiv()) {
       if (cadLauf.auswahl.length) {
         cadLauf.auswahl = [];
+        cadGriffeAktualisieren();
         cadZeichneAuflage();
         cadMeldung("Auswahl aufgehoben.");
       }
@@ -7280,6 +7287,7 @@
       cadMerken();
       cadSetzeKante(ref, neu.a, neu.b);
       pruneNodes(); refreshAll(); cadZeichneAuflage();
+      cadGriffeAktualisieren();
       cadMeldung(`${k.bezeichnung} gedehnt auf ${cadZahlText(cadAbstand(neu.a, neu.b), 3)} m.`, "echo");
       return;
     }
@@ -7300,7 +7308,7 @@
       cadMeldung(`${k.bezeichnung} gestutzt – ${erg.reste.length} Reststück`
         + `${erg.reste.length === 1 ? "" : "e"}.`, "echo");
     }
-    pruneNodes(); refreshAll(); cadZeichneAuflage();
+    pruneNodes(); refreshAll(); cadGriffeAktualisieren(); cadZeichneAuflage();
   }
 
   /* ---- Zeiger auf der Zeichenfläche */
@@ -7318,6 +7326,15 @@
         x2: cadZeigerBild.x, y2: cadZeigerBild.y,
         art: cadZeigerBild.x < cadRahmenStart.x ? "kreuzen" : "fenster" };
     }
+    /* Griff unter dem Zeiger: er wird warm, damit man sieht, was man
+       anfassen würde. Während ein Griff schon hängt, wird nicht
+       weitergesucht. */
+    if (!cadGriffAktiv() && !cadAktiv() && cadGriffe.length) {
+      const t = cadGriffTreffer(cadGriffe, q, sketch.meterJeBildpunkt() * 9);
+      cadGriffUeber = t ? t.index : null;
+    } else if (!cadGriffAktiv()) {
+      cadGriffUeber = null;
+    }
     cadZeichneAuflage();
   }
 
@@ -7334,7 +7351,22 @@
     cadZeiger = q;
     const s = cadSchrittJetzt();
 
+    // Ein hängender Griff wird mit dem nächsten Klick festgeschrieben
+    if (cadGriffAktiv()) { cadGriffAusfuehren(q); return true; }
+
     if (!cadAktiv()) {
+      // Liegt ein Griff unter dem Zeiger, wird er angefasst – das geht
+      // vor dem Wählen eines anderen Objekts
+      if (cadGriffe.length) {
+        const t = cadGriffTreffer(cadGriffe, q, sketch.meterJeBildpunkt() * 9);
+        if (t) {
+          cadGriffFassen(t.index);
+          cadMeldung(`Griff angefasst (${t.griff.eintraege.length} Objekt`
+            + `${t.griff.eintraege.length === 1 ? "" : "e"}). `
+            + "Leertaste wechselt die Betriebsart, Esc bricht ab.");
+          return true;
+        }
+      }
       const o = cadObjekte();
       const treffer = cadAuswahlPunkt(q, o.kanten, o.punkte, sketch.meterJeBildpunkt() * 10);
       if (treffer) {
@@ -7377,9 +7409,144 @@
     if (i >= 0) cadLauf.auswahl.splice(i, 1);
     else if (dazu) cadLauf.auswahl.push(ref);
     else cadLauf.auswahl = [ref];
+    cadGriffeAktualisieren();
     cadZeichneAuflage();
     const k = cadKante(ref);
     cadMeldung(`${cadLauf.auswahl.length} gewählt${k && k.bezeichnung ? ` (${k.bezeichnung})` : ""}.`);
+  }
+
+
+  /* ---- Griffe: anfassen und ziehen ohne Befehl */
+
+  let cadGriffe = [];           // zusammengefasste Griffe der Auswahl
+  let cadGriffUeber = null;     // Griff unter dem Zeiger
+  let cadGriffHeiss = null;     // angefasster Griff { griff, ausgang }
+  let cadGriffModus = 0;        // Zeiger in CAD_GRIFF_MODI
+
+  /** Griffe aus der Auswahl neu bilden. */
+  function cadGriffeAktualisieren() {
+    if (!cadLauf.auswahl.length) { cadGriffe = []; cadGriffUeber = null; return; }
+    const o = cadObjekte();
+    cadGriffe = cadGriffeSammeln(o.kanten, o.punkte, cadLauf.auswahl);
+  }
+
+  const cadGriffAktiv = () => cadGriffHeiss !== null;
+
+  /**
+   * Einen Griff anfassen.
+   *
+   * Der angefasste Griff wird warm und führt von da an den Zeiger. Die
+   * Leertaste schaltet die Betriebsart weiter – Strecken, Verschieben,
+   * Drehen, Skalieren, Spiegeln –, genau wie im Zeichenprogramm.
+   */
+  function cadGriffFassen(index) {
+    const griff = cadGriffe[index];
+    if (!griff) return;
+    cadGriffHeiss = { index, griff: { u: griff.u, v: griff.v }, eintraege: griff.eintraege };
+    cadGriffModus = 0;
+    cadLauf.basis = { u: griff.u, v: griff.v };
+    cadGriffFrageZeigen();
+    cadZeichneAuflage();
+  }
+
+  function cadGriffFrageZeigen() {
+    const m = CAD_GRIFF_MODI[cadGriffModus];
+    cadFrage(`${m.name} – ${m.frage} [Leertaste wechselt]`);
+    cadEl("cadEingabe").focus();
+  }
+
+  function cadGriffModusWeiter() {
+    cadGriffModus = (cadGriffModus + 1) % CAD_GRIFF_MODI.length;
+    cadGriffFrageZeigen();
+    cadMeldung(`Griff: ${CAD_GRIFF_MODI[cadGriffModus].name}`);
+    cadZeichneAuflage();
+  }
+
+  function cadGriffLoslassen() {
+    cadGriffHeiss = null;
+    cadGriffModus = 0;
+    cadLauf.basis = null;
+    cadFrage("");
+    cadGriffeAktualisieren();
+    cadZeichneAuflage();
+  }
+
+  /** Was der Griffzug aus den gewählten Objekten macht – als Liste. */
+  function cadGriffErgebnis(ziel) {
+    if (!cadGriffHeiss || !ziel) return [];
+    const modus = CAD_GRIFF_MODI[cadGriffModus].id;
+    const o = cadObjekte();
+    const ergebnis = [];
+    cadLauf.auswahl.forEach((ref) => {
+      const k = o.kanten.find((x) => x.id === ref.id && x.quelle === ref.quelle);
+      if (!k) {
+        // Punktbauteil: nur beim Verschieben und bei den Abbildungen bewegt
+        const pt = o.punkte.find((x) => x.id === ref.id && x.quelle === ref.quelle);
+        if (!pt) return;
+        const haengt = cadGriffHeiss.eintraege.some((e) => e.id === ref.id && e.quelle === ref.quelle);
+        const r = cadGriffPunkt({ u: pt.u, v: pt.v }, haengt, ziel, modus);
+        if (r) ergebnis.push({ ref, punkt: r });
+        return;
+      }
+      const rollen = cadGriffHeiss.eintraege
+        .filter((e) => e.id === ref.id && e.quelle === ref.quelle).map((e) => e.rolle);
+      // Verschieben, Drehen, Skalieren und Spiegeln fassen die ganze
+      // Auswahl, auch Teile, die nicht am Griff hängen – wie in AutoCAD
+      const alleFassen = modus !== "strecken";
+      if (!rollen.length && !alleFassen) return;
+      const neu = cadGriffAnwenden({ a: k.a, b: k.b }, rollen, cadGriffHeiss.griff, ziel, modus);
+      if (neu) ergebnis.push({ ref, kante: neu });
+    });
+    return ergebnis;
+  }
+
+  /** Ein Punktbauteil unter dem Griffzug. */
+  function cadGriffPunkt(p, haengtAmGriff, ziel, modus) {
+    const g = cadGriffHeiss.griff;
+    const d = { u: ziel.u - g.u, v: ziel.v - g.v };
+    if (modus === "strecken") return haengtAmGriff ? { u: ziel.u, v: ziel.v } : null;
+    if (modus === "verschieben") return cadVerschiebePunkt(p, d);
+    if (modus === "drehen") return cadDrehePunkt(p, g, cadWinkel(g, ziel));
+    if (modus === "skalieren") {
+      const f = cadAbstand(g, ziel);
+      return f < 1e-9 ? null : cadSkalierePunkt(p, g, f);
+    }
+    if (modus === "spiegeln") {
+      return cadAbstand(g, ziel) < 1e-9 ? null : cadSpiegelePunkt(p, g, ziel);
+    }
+    return null;
+  }
+
+  /** Den Griffzug festschreiben. */
+  function cadGriffAusfuehren(ziel) {
+    const ergebnis = cadGriffErgebnis(ziel);
+    if (!ergebnis.length) {
+      cadMeldung("Der Zug ändert nichts.", "fehler");
+      cadGriffLoslassen();
+      return;
+    }
+    cadMerken();
+    let n = 0;
+    ergebnis.forEach((e) => {
+      if (e.kante) { if (cadSetzeKante(e.ref, e.kante.a, e.kante.b)) n += 1; }
+      else if (e.punkt) {
+        const bt = model.beton.get(e.ref.id);
+        if (bt) { bt.p1 = cadNachRaum(e.punkt); n += 1; }
+      }
+    });
+    const modus = CAD_GRIFF_MODI[cadGriffModus];
+    const von = cadGriffHeiss.griff;
+    const weite = cadAbstand(von, ziel);
+    const winkel = cadWinkelNormal(cadWinkel(von, ziel));
+    cadGriffLoslassen();
+    pruneNodes();
+    refreshAll();
+    cadGriffeAktualisieren();
+    cadZeichneAuflage();
+    const text = `${modus.name}: ${n} Objekte · ${cadZahlText(weite, 3)} m · `
+      + `${cadZahlText(winkel, 1)}°`;
+    cadMeldung(text, "echo");
+    setStatus(`${modus.name} über Griff: ${n} Objekte geändert.`, "ok");
   }
 
   /* ---- Auswahlrahmen beim Ziehen mit der linken Taste */
@@ -7400,8 +7567,14 @@
     el.addEventListener("pointerdown", (ereignis) => {
       if (ereignis.button !== 0 || ereignis.pointerType === "touch") return;
       const s = cadSchrittJetzt();
-      const waehlbar = !cadAktiv() || (s && s.art === "auswahl");
+      const waehlbar = !cadGriffAktiv() && (!cadAktiv() || (s && s.art === "auswahl"));
       if (!waehlbar) return;
+      // Auf einem Griff wird gefasst, nicht aufgezogen
+      const rohG = sketch.pointOnWorkPlane(ereignis);
+      if (rohG && cadGriffe.length && !cadAktiv()) {
+        const { ebene } = cadEbeneJetzt();
+        if (cadGriffTreffer(cadGriffe, cad2d(rohG, ebene), sketch.meterJeBildpunkt() * 9)) return;
+      }
       const rect = el.getBoundingClientRect();
       const roh = sketch.pointOnWorkPlane(ereignis);
       if (!roh) return;
@@ -7449,6 +7622,7 @@
           cadLauf.auswahl.push(ref);
         }
       });
+      cadGriffeAktualisieren();
       cadZeichneAuflage();
       cadMeldung(`${erg.art === "kreuzen" ? "Kreuzen" : "Fenster"}: `
         + `${erg.ids.length} getroffen, ${cadLauf.auswahl.length} gewählt.`);
@@ -7472,6 +7646,21 @@
    */
   function cadZeileVerarbeiten(roh) {
     const text = String(roh || "").trim();
+
+    /* Hängt ein Griff, ist die Eingabe sein Zielpunkt – Länge, Winkel
+       oder Koordinate, genau wie bei einem Befehl. */
+    if (cadGriffAktiv()) {
+      if (!text) { cadGriffLoslassen(); cadMeldung("Griff losgelassen."); return; }
+      const richtung = cadSpurInfo ? cadSpurInfo.winkel
+        : (cadZeiger ? cadWinkel(cadLauf.basis, cadZeiger) : null);
+      const p = cadEingabePunkt(text, cadLauf.basis, richtung);
+      if (!p || p.fehler) {
+        cadMeldung(p && p.fehler ? p.fehler : `\u201e${text}\u201c ist kein Punkt.`, "fehler");
+        return;
+      }
+      cadGriffAusfuehren({ u: p.u, v: p.v });
+      return;
+    }
 
     if (!cadAktiv()) {
       if (!text) {
@@ -7565,6 +7754,11 @@
       return;
     }
     if (e.key === "Escape") { e.preventDefault(); cadEingabeFeld.value = ""; cadAbbruch(); return; }
+    if (e.key === " " && !cadEingabeFeld.value.trim() && cadGriffAktiv()) {
+      e.preventDefault();
+      cadGriffModusWeiter();
+      return;
+    }
     if (e.key === " " && !cadEingabeFeld.value.trim() && !cadAktiv()) {
       // Leertaste wiederholt den letzten Befehl, wie gewohnt
       e.preventDefault();
@@ -7668,6 +7862,7 @@
       e.preventDefault();
       cadMerken();
       const n = cadLoescheAuswahl();
+      cadGriffe = [];
       pruneNodes(); refreshAll(); cadZeichneAuflage();
       cadMeldung(`${n} Objekte gelöscht.`, "echo");
       return;
@@ -7689,10 +7884,13 @@
   };
 
   sketch.renderer.domElement.addEventListener("pointerleave", () => {
-    cadZeiger = null;
     cadZeigerBild = null;
     cadFangTreffer = null;
     cadSpurInfo = null;
+    cadGriffUeber = null;
+    // Ein hängender Griff bleibt hängen: man darf den Zeiger kurz
+    // verlassen, um den Zielpunkt einzutippen
+    if (!cadGriffAktiv() && !cadAktiv()) cadZeiger = null;
     cadZeichneAuflage();
   });
 

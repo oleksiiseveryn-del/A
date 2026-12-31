@@ -755,3 +755,110 @@ function cadFlaeche(punkte) {
   }
   return { flaeche: Math.abs(a) / 2, umfang: u };
 }
+
+/* ------------------------------------------------------------- Griffe */
+
+/**
+ * Griffe der Auswahl, nach Lage zusammengefasst.
+ *
+ * Ein Griff an einer Stelle kann zu mehreren Objekten gehören: an einem
+ * Fachwerkknoten treffen sich vier Stäbe. Fasst man dort an, sollen alle
+ * vier mitgehen – sonst reißt das Tragwerk auseinander. Deshalb werden
+ * die Griffe nach ihrer Lage gruppiert und tragen alle Einträge, die
+ * dort hängen.
+ *
+ * Jede Kante bekommt drei Griffe: beide Enden zum Strecken und die Mitte
+ * zum Verschieben des ganzen Teils. Punktbauteile bekommen einen.
+ *
+ * @param {Array} kanten - [{id, quelle, a, b}]
+ * @param {Array} punkte - [{id, quelle, u, v}]
+ * @param {Array} auswahl - [{id, quelle}]
+ * @returns {Array} [{ u, v, eintraege: [{ id, quelle, rolle }] }]
+ */
+function cadGriffeSammeln(kanten, punkte, auswahl) {
+  const gewaehlt = (o) => (auswahl || []).some((r) => r.id === o.id && r.quelle === o.quelle);
+  const gruppen = [];
+  const schluessel = 1e6;                              // Zusammenfassen auf 1 µm
+  const nimm = (u, v, id, quelle, rolle) => {
+    const ru = Math.round(u * schluessel), rv = Math.round(v * schluessel);
+    let g = gruppen.find((x) => x.ru === ru && x.rv === rv);
+    if (!g) { g = { ru, rv, u, v, eintraege: [] }; gruppen.push(g); }
+    g.eintraege.push({ id, quelle, rolle });
+  };
+  (kanten || []).filter(gewaehlt).forEach((k) => {
+    nimm(k.a.u, k.a.v, k.id, k.quelle, "a");
+    nimm(k.b.u, k.b.v, k.id, k.quelle, "b");
+    nimm((k.a.u + k.b.u) / 2, (k.a.v + k.b.v) / 2, k.id, k.quelle, "mitte");
+  });
+  (punkte || []).filter(gewaehlt).forEach((p) => nimm(p.u, p.v, p.id, p.quelle, "punkt"));
+  return gruppen.map((g) => ({ u: g.u, v: g.v, eintraege: g.eintraege }));
+}
+
+/** Den Griff unter dem Zeiger finden. */
+function cadGriffTreffer(griffe, ziel, radius) {
+  const r = radius === undefined ? 0.2 : radius;
+  let bester = null;
+  (griffe || []).forEach((g, i) => {
+    const d = Math.hypot(g.u - ziel.u, g.v - ziel.v);
+    if (d <= r && (!bester || d < bester.d)) bester = { index: i, griff: g, d };
+  });
+  return bester;
+}
+
+/**
+ * Betriebsarten eines angefassten Griffs.
+ *
+ * Mit der Leertaste wird durchgeschaltet, wie in AutoCAD. Strecken ist
+ * die erste und häufigste: der angefasste Punkt wandert, der Rest
+ * bleibt stehen.
+ */
+const CAD_GRIFF_MODI = [
+  { id: "strecken", name: "Strecken", frage: "Streckpunkt" },
+  { id: "verschieben", name: "Verschieben", frage: "Zielpunkt" },
+  { id: "drehen", name: "Drehen", frage: "Drehwinkel oder Punkt" },
+  { id: "skalieren", name: "Skalieren", frage: "Faktor oder Punkt" },
+  { id: "spiegeln", name: "Spiegeln", frage: "zweiter Punkt der Achse" },
+];
+
+/**
+ * Was ein Griffzug aus einer Kante macht.
+ *
+ * @param {Object} kante - { a, b } der Kante vor der Änderung
+ * @param {Array} rollen - welche Rollen dieser Kante am Griff hängen
+ * @param {Object} griff - Lage des angefassten Griffs
+ * @param {Object} ziel - wohin gezogen wird
+ * @param {string} modus - aus CAD_GRIFF_MODI
+ * @returns {{a,b}|null} die geänderte Kante, oder null wenn unverändert
+ */
+function cadGriffAnwenden(kante, rollen, griff, ziel, modus) {
+  const d = { u: ziel.u - griff.u, v: ziel.v - griff.v };
+  if (modus === "verschieben") {
+    return { a: cadVerschiebePunkt(kante.a, d), b: cadVerschiebePunkt(kante.b, d) };
+  }
+  if (modus === "drehen") {
+    const w = cadWinkel(griff, ziel);
+    return { a: cadDrehePunkt(kante.a, griff, w), b: cadDrehePunkt(kante.b, griff, w) };
+  }
+  if (modus === "skalieren") {
+    const f = cadAbstand(griff, ziel);
+    if (f < 1e-9) return null;
+    return { a: cadSkalierePunkt(kante.a, griff, f), b: cadSkalierePunkt(kante.b, griff, f) };
+  }
+  if (modus === "spiegeln") {
+    if (cadAbstand(griff, ziel) < 1e-9) return null;
+    return { a: cadSpiegelePunkt(kante.a, griff, ziel), b: cadSpiegelePunkt(kante.b, griff, ziel) };
+  }
+  // Strecken: nur die Enden wandern, die wirklich am Griff hängen
+  const neu = { a: { u: kante.a.u, v: kante.a.v }, b: { u: kante.b.u, v: kante.b.v } };
+  let geaendert = false;
+  rollen.forEach((rolle) => {
+    if (rolle === "a") { neu.a = { u: ziel.u, v: ziel.v }; geaendert = true; }
+    else if (rolle === "b") { neu.b = { u: ziel.u, v: ziel.v }; geaendert = true; }
+    else if (rolle === "mitte") {
+      neu.a = cadVerschiebePunkt(neu.a, d);
+      neu.b = cadVerschiebePunkt(neu.b, d);
+      geaendert = true;
+    }
+  });
+  return geaendert ? neu : null;
+}

@@ -190,18 +190,39 @@ wählt alles der Arbeitsebene. Wer erst wählt und dann den Befehl aufruft, wird
 nicht noch einmal gefragt; nach einem fertigen Befehl wird die Auswahl
 aufgehoben.
 
+### Griffe
+
+Ein gewähltes Objekt zeigt **Griffe**: blaue Quadrate an beiden Enden und in der
+Mitte. Fährt der Zeiger darüber, wird der Griff warm; ein Klick fasst ihn an,
+ein zweiter schreibt den Zug fest. Esc bricht ab, die **Leertaste wechselt die
+Betriebsart**:
+
+| Betriebsart | was geschieht |
+|---|---|
+| **Strecken** | nur der angefasste Punkt wandert, der Rest bleibt stehen |
+| **Verschieben** | die ganze Auswahl wandert mit |
+| **Drehen** | die Auswahl dreht sich um den Griff |
+| **Skalieren** | die Auswahl wird vom Griff aus gestreckt |
+| **Spiegeln** | der Griff und der Zielpunkt bilden die Achse |
+
+**Griffe an derselben Stelle gehören zusammen.** An einem Fachwerkknoten treffen
+sich vier Stäbe; fasst man dort an, gehen alle vier mit – sonst risse das
+Tragwerk auseinander. Der Zielpunkt lässt sich wie überall eintippen
+(`@0;-3`, `@5<45`), es gelten Objektfang, Ortho und Polarspur, und die
+Vorschau zeigt vor dem Festschreiben, was herauskommt.
+
 ### Tasten
 
 `F3` Objektfang · `F7` Raster · `F8` Ortho · `F9` Fang · `F10` Polar ·
-`F12` dynamische Eingabe · `Esc` bricht ab · `Enter` oder `Leertaste` wiederholt
+`F12` dynamische Eingabe · `Esc` bricht ab · `Enter` wiederholt
 den letzten Befehl · `Entf` löscht die Auswahl · `Strg+Z` / `Strg+Y` nehmen
 zurück und stellen wieder her. Ein Buchstabe springt in die Befehlszeile.
 
 **Nicht enthalten**: Bögen, Kreise und Splines als Zeichenobjekte – das Modell
 dieser Anwendung kennt nur gerade Bauteile; deshalb bildet „Ecke" den
 Schnittpunkt (Halbmesser null) und keinen Rundungsbogen. Ebenso fehlen
-Schraffuren, Blöcke, externe Referenzen, Layoutbereiche, Griffe zum Ziehen
-einzelner Endpunkte und das Lesen und Schreiben von DWG – ausgegeben wird
+Schraffuren, Blöcke, externe Referenzen, Layoutbereiche, Bemaßung und Text als
+Zeichenobjekte und das Lesen und Schreiben von DWG – ausgegeben wird
 **DXF R12**, das jedes CAD liest.
 
 ## Anschlüsse
