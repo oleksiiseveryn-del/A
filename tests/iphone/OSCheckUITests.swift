@@ -37,10 +37,17 @@ final class OSCheckUITests: XCTestCase {
         confirm.tap()
         sleep(3)
         XCUIDevice.shared.press(.home)
-        let symbol = springboard.icons["OS"].firstMatch
-        if !symbol.waitForExistence(timeout: 20) { shot("home-fehler"); XCTFail("Symbol OS fehlt") }
-        for _ in 0..<4 where !symbol.isHittable { springboard.swipeLeft() }
+        sleep(3)
+        // The icon exists twice, on a home page and in the app library: take the visible one.
+        var symbol: XCUIElement?
+        for _ in 0..<4 {
+            symbol = springboard.icons.matching(identifier: "OS").allElementsBoundByIndex.first { $0.exists && $0.isHittable }
+            if symbol != nil { break }
+            springboard.swipeLeft()
+            sleep(1)
+        }
         shot("home-2-symbol")
+        guard let symbol else { return XCTFail("Symbol OS fehlt") }
         symbol.tap()
         sleep(5)
         shot("home-3-start")
@@ -85,7 +92,7 @@ final class OSCheckUITests: XCTestCase {
             }
         }
         XCTAssertTrue(messages.wait(for: .runningForeground, timeout: 15), "Nachrichten öffnet sich nicht")
-        sleep(3)
+        sleep(12) // first start of Messages
         shot(name + "-5-nachrichten")
         let text = messages.descendants(matching: .any).matching(NSPredicate(format: "value CONTAINS 'Hallo aus OS' OR label CONTAINS 'Hallo aus OS'")).firstMatch
         print("PRÜFUNG \(name): Text in Nachrichten \(text.waitForExistence(timeout: 10))")
@@ -93,14 +100,13 @@ final class OSCheckUITests: XCTestCase {
         sleep(2)
         shot(name + "-6-zurueck")
         XCTAssertTrue(app.webViews.staticTexts.matching(NSPredicate(format: "label CONTAINS 'an SMS übergeben'")).firstMatch.waitForExistence(timeout: 15), "Chat nach der Rückkehr nicht da")
-        tap(app, "Diktieren")
-        sleep(2)
-        shot(name + "-7-diktat")
-        for owner in [app, springboard] {
-            let refuse = owner.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Don' OR label == 'Cancel'")).firstMatch
-            if refuse.exists { refuse.tap() }
+        // Speech recognition freezes the simulator in Safari; from the home screen OS uses the keyboard instead.
+        if app == webApp {
+            tap(app, "Diktieren")
+            sleep(1)
+            shot(name + "-7-diktat")
+            XCTAssertTrue(app.keyboards.firstMatch.exists, "Tastatur zum Diktieren fehlt")
         }
-        sleep(1)
         tap(app, "Zurück")
     }
 
