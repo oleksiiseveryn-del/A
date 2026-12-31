@@ -20,7 +20,8 @@ const find = async (css) => {
     catch (error) { if (i === 8) throw new Error(`${css} fehlt. ${await js("return JSON.stringify(window.trace)")}`); await wait(400); }
   }
 };
-const tap = async (css) => { await wd("POST", `/element/${await find(css)}/click`, {}); await wait(500); };
+// Slowly, like a person: safaridriver mixes up touches that follow each other quickly.
+const tap = async (css) => { const el = await find(css); await wait(400); await wd("POST", `/element/${el}/click`, {}); await wait(1600); };
 const type = async (css, text) => { await wd("POST", `/element/${await find(css)}/value`, { text }); await wait(300); };
 const shot = (name) => { execFileSync("xcrun", ["simctl", "io", udid, "screenshot", path.join(out, name + ".png")], { stdio: "ignore" }); };
 const failures = [];
