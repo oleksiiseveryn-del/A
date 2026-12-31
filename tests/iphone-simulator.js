@@ -14,7 +14,12 @@ async function wd(method, route, body) {
   return value;
 }
 const js = (script, ...args) => wd("POST", "/execute/sync", { script, args });
-const find = async (css) => Object.values(await wd("POST", "/element", { using: "css selector", value: css }))[0];
+const find = async (css) => {
+  for (let i = 0; ; i++) {
+    try { return Object.values(await wd("POST", "/element", { using: "css selector", value: css }))[0]; }
+    catch (error) { if (i === 8) throw new Error(`${css} fehlt. ${await js("return JSON.stringify(window.trace)")}`); await wait(400); }
+  }
+};
 const tap = async (css) => { await wd("POST", `/element/${await find(css)}/click`, {}); await wait(500); };
 const type = async (css, text) => { await wd("POST", `/element/${await find(css)}/value`, { text }); await wait(300); };
 const shot = (name) => { execFileSync("xcrun", ["simctl", "io", udid, "screenshot", path.join(out, name + ".png")], { stdio: "ignore" }); };
@@ -35,7 +40,14 @@ const check = (name, ok, detail = "") => { console.log((ok ? "ok      " : "FEHLE
   }
   await wd("POST", "/url", { url: app });
   await wait(2500);
-  await js("window.errors = []; window.addEventListener('error', (e) => errors.push(e.message))");
+  await js(`window.errors = []; window.trace = [];
+    window.addEventListener('error', (e) => { errors.push(e.message); trace.push('Fehler ' + e.message); });
+    for (const type of ['touchstart', 'touchend', 'pointerup', 'click']) window.addEventListener(type, (e) => {
+      const p = e.changedTouches ? e.changedTouches[0] : e;
+      trace.push(type + ' ' + (e.target.id || e.target.className?.baseVal || e.target.className || e.target.tagName) + ' ' + Math.round(p.clientX) + ',' + Math.round(p.clientY));
+      if (trace.length > 40) trace.shift();
+    }, true);
+    new MutationObserver((list) => list.forEach((m) => { m.addedNodes.forEach((n) => n.id && trace.push('+' + n.id)); m.removedNodes.forEach((n) => n.id && trace.push('-' + n.id)); })).observe(document.body, { childList: true });`);
   shot("1-start");
   while (await js("return !!document.querySelector('#ob-next')")) await tap("#ob-next");
   shot("2-chats");
