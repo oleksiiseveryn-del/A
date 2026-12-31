@@ -1,0 +1,31 @@
+name: Web-App im iPhone-Simulator prüfen
+
+# Runs the app in the real Safari of an iPhone simulator, with screenshots.
+on:
+  push:
+    paths: ["web/**", "tests/**", ".github/workflows/web-test.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  iphone:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start simulator, Safari driver and app
+        run: |
+          UDID=$(xcrun simctl list devices available | grep -m1 -E 'iPhone 1[5-9]' | grep -oE '[0-9A-F-]{36}')
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          sudo safaridriver --enable
+          (cd web && python3 -m http.server 8765 >/dev/null 2>&1 &)
+          (safaridriver -p 4444 >/dev/null 2>&1 &)
+          sleep 3
+      - run: node tests/iphone-simulator.js http://localhost:8765/ "$UDID" bilder
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: iphone, path: bilder }

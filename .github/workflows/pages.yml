@@ -2,10 +2,11 @@ name: Web-App veröffentlichen
 
 # Publishes the app to GitHub Pages: https://oleksiiseveryn-del.github.io/A/
 # (index.html at the root forwards to web/, where the PWA lives).
+# Only a version that passes the tests in Apple's browser engine goes online.
 on:
   push:
     branches: [main, claude/unified-messenger-iphone-app-67g1uc]
-    paths: ["web/**", "index.html", ".github/workflows/pages.yml"]
+    paths: ["web/**", "tests/web.test.js", "index.html", ".github/workflows/pages.yml"]
   workflow_dispatch:
 
 permissions:
@@ -18,7 +19,21 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  webkit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm install --no-save playwright@1.63.0 && npx playwright install --with-deps webkit
+      - run: node tests/web.test.js webkit bilder
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: webkit, path: bilder }
+
   deploy:
+    needs: webkit
     runs-on: ubuntu-latest
     environment:
       name: github-pages

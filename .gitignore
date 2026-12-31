@@ -4,3 +4,5 @@ DerivedData/
 .build/
 .DS_Store
 UniMessenger/Info.plist
+node_modules/
+bilder/

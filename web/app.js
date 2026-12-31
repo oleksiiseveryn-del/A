@@ -1,6 +1,8 @@
 "use strict";
-// OS Web (PWA) – same feature set as the native iOS app, runs in Safari
-// and can be added to the iPhone home screen. All data stays in this browser.
+// OS Web (PWA): runs in Safari and from the iPhone home screen. All data stays on this device.
+
+const APP_VERSION = "2026.12.31-1";
+const INTRO_VERSION = 3; // raise to show the introduction again
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -11,6 +13,9 @@ const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
   : "id-" + Date.now().toString(36) + Math.random().toString(36).slice(2));
+
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const isStandalone = window.navigator.standalone === true || window.matchMedia("(display-mode: standalone)").matches;
 
 const store = {
   get(key, fallback) {
@@ -23,7 +28,8 @@ const store = {
     try {
       if (value == null) localStorage.removeItem("um." + key);
       else localStorage.setItem("um." + key, JSON.stringify(value));
-    } catch { /* storage full or disabled */ }
+      return true;
+    } catch { return false; } // storage full or disabled
   },
 };
 
@@ -43,7 +49,7 @@ function toast(text) {
   el.textContent = text;
   el.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.hidden = true; }, 4000);
+  toastTimer = setTimeout(() => { el.hidden = true; }, Math.max(3500, text.length * 70));
 }
 
 // ---------------------------------------------------------------------------
@@ -89,8 +95,7 @@ const objectURLs = new Map(); // attachment key -> object URL
 const attKey = (att) => att.src.type + ":" + (att.src.mxc || att.src.fileId || att.src.key);
 const kindFor = (mime = "") => mime.startsWith("image/") ? "image" : mime.startsWith("video/") ? "video"
   : mime.startsWith("audio/") ? "audio" : "file";
-const fileIcon = (att) => ({ image: "🖼", video: "🎬", audio: "🎤" }[att.kind]
-  || (/pdf/.test(att.mime) ? "📕" : /sheet|excel|csv/.test(att.mime) ? "📊" : /word|document/.test(att.mime) ? "📘" : /dwg|dxf|cad/i.test(att.name) ? "📐" : "📄"));
+const fileIcon = (att) => icon({ image: "image", video: "video", audio: "mic" }[att.kind] || "file");
 function formatSize(bytes) {
   if (!bytes) return "";
   return bytes < 1024 * 1024 ? Math.max(1, Math.round(bytes / 1024)) + " KB" : (bytes / 1024 / 1024).toFixed(1).replace(".", ",") + " MB";
@@ -137,39 +142,35 @@ const voiceSettings = () => ({ lang: store.get("speechLang", "de-DE"), rate: Num
 const dictation = {
   Recognition: window.SpeechRecognition || window.webkitSpeechRecognition,
   rec: null,
-  // Streams the recognised text (final + interim) to onText; onEnd gets the last full text.
-  start({ onText, onEnd }) {
-    if (!this.Recognition) {
-      toast("Spracheingabe wird hier nicht unterstützt – bitte das Mikrofon der iPhone-Tastatur nutzen.");
-      onEnd?.("");
-      return false;
-    }
+  blocked: false,
+  // Home-screen apps on iOS expose the interface, but every start fails.
+  get usable() { return !!this.Recognition && !this.blocked && !(isIOS && isStandalone); },
+  // Streams the recognised text (final + interim) to onText; onBlocked runs when the system refuses.
+  start({ onText, onEnd, onBlocked }) {
     this.stop();
     const rec = new this.Recognition();
     rec.lang = voiceSettings().lang;
     rec.interimResults = true;
     rec.continuous = true;
-    let finalText = "", latest = "";
+    let finalText = "";
     rec.onresult = (e) => {
       let interim = "";
       for (let i = e.resultIndex; i < e.results.length; i++) {
         if (e.results[i].isFinal) finalText += e.results[i][0].transcript + " ";
         else interim += e.results[i][0].transcript;
       }
-      latest = (finalText + interim).replace(/\s+/g, " ").trim();
-      onText(latest);
+      onText((finalText + interim).replace(/\s+/g, " ").trim());
     };
     rec.onerror = (e) => {
-      if (e.error === "not-allowed" || e.error === "service-not-allowed") toast("Mikrofon bzw. Spracherkennung nicht erlaubt – in den iPhone-Einstellungen für Safari erlauben.");
-      else if (e.error !== "aborted" && e.error !== "no-speech") toast("Spracheingabe: " + e.error);
+      if (/not-allowed|audio-capture|language-not-supported/.test(e.error)) { this.blocked = true; onBlocked(); }
+      else if (e.error === "network") toast("Spracheingabe braucht eine Internetverbindung.");
     };
     rec.onend = () => {
       if (this.rec === rec) this.rec = null;
-      onEnd?.(latest);
+      onEnd();
     };
     this.rec = rec;
-    try { rec.start(); } catch { this.rec = null; onEnd?.(""); return false; }
-    return true;
+    try { rec.start(); } catch { this.rec = null; this.blocked = true; onEnd(); onBlocked(); }
   },
   stop() { try { this.rec?.stop(); } catch { /* already stopped */ } },
   get active() { return !!this.rec; },
@@ -238,27 +239,23 @@ const PLATFORMS = {
   instagram: { name: "Instagram", color: "#e1306c", abbr: "IG" },
   facebook: { name: "Messenger", color: "#0084ff", abbr: "FB" },
   imessage: { name: "iMessage", color: "#34c759", abbr: "iM" },
-  sms: { name: "SMS", color: "#34c759", abbr: "SMS" },
+  sms: { name: "SMS", color: "#2f9e44", abbr: "SM" },
   email: { name: "E-Mail", color: "#ff9500", abbr: "@" },
   slack: { name: "Slack", color: "#4a154b", abbr: "SL" },
   teams: { name: "Teams", color: "#5059c9", abbr: "MS" },
   linkedin: { name: "LinkedIn", color: "#0a66c2", abbr: "in" },
   matrix: { name: "Matrix", color: "#555", abbr: "[m]" },
-  demo: { name: "Demo", color: "#8e44ad", abbr: "✦" },
 };
 // Bridge bots installed by server/install.sh (mautrix default names) and their login commands.
 const BRIDGES = [
-  { name: "WhatsApp", icon: "🟢", bot: "whatsappbot", command: "login phone" },
-  { name: "Signal", icon: "🔵", bot: "signalbot", command: "login" },
-  { name: "Instagram", icon: "📸", bot: "instagrambot", command: "login" },
-  { name: "Facebook Messenger", icon: "💬", bot: "messengerbot", command: "login" },
+  { name: "WhatsApp", platform: "whatsapp", bot: "whatsappbot", command: "login phone" },
+  { name: "Signal", platform: "signal", bot: "signalbot", command: "login" },
+  { name: "Instagram", platform: "instagram", bot: "instagrambot", command: "login" },
+  { name: "Messenger", platform: "facebook", bot: "messengerbot", command: "login" },
 ];
 const PRIORITY_LABEL = { urgent: "Dringend", normal: "Normal", low: "Niedrig" };
-const ACCOUNT_KINDS = {
-  matrix: "Matrix / Bridges (WhatsApp, Signal, Instagram …)",
-  telegramBot: "Telegram Bot",
-  demo: "Demo-Daten",
-};
+const PHONE_ID = "phone"; // built-in account: messages go out through the apps on this iPhone
+const ACCOUNT_KINDS = { phone: "Über das iPhone", matrix: "Eigener Server", telegramBot: "Telegram-Bot" };
 const TONES = { professional: "Professionell", friendly: "Freundlich", short: "Kurz & knapp", formal: "Förmlich (Sie)" };
 const LANGUAGES = { matchSender: "Wie der Absender", german: "Deutsch", english: "Englisch", ukrainian: "Ukrainisch" };
 const MODELS = { "claude-opus-5": "Claude Opus 5 (beste Qualität)", "claude-sonnet-5": "Claude Sonnet 5 (schneller, günstiger)" };
@@ -288,7 +285,7 @@ const state = {
   templates: store.get("templates", DEFAULT_TEMPLATES),
   briefing: store.get("briefing", null),
   briefingLoading: false,
-  accounts: store.get("accounts", null) ?? [{ id: uuid(), kind: "demo", name: "Demo", enabled: true }],
+  accounts: store.get("accounts", []),
   conversations: store.get("conversations", []),
   deletedChats: store.get("deletedChats", {}), // convID -> time of deletion; older messages stay hidden
   contacts: store.get("contacts", []),
@@ -297,9 +294,22 @@ const state = {
   model: store.get("model", "claude-opus-5"),
   autoTriage: store.get("autoTriage", true),
   accountErrors: {},
-  refreshing: false,
   triaging: false,
 };
+
+// Brings stored or restored data into the current form.
+function prepareState() {
+  // Earlier versions started with example chats that led nowhere.
+  const examples = new Set(state.accounts.filter((a) => a.kind === "demo").map((a) => a.id));
+  if (examples.size) {
+    state.conversations = state.conversations.filter((c) => !examples.has(c.accountID));
+    state.briefing = null;
+  }
+  state.accounts = state.accounts.filter((a) => a.kind === "matrix" || a.kind === "telegramBot");
+  state.accounts.unshift({ id: PHONE_ID, kind: "phone", name: ACCOUNT_KINDS.phone, enabled: true });
+  for (const k of state.contacts) k.id ??= uuid();
+}
+prepareState();
 
 const secretKey = (accountID) => "secret." + accountID;
 const tokenKey = (accountID) => "token." + accountID;
@@ -307,15 +317,11 @@ const convID = (c) => c.accountID + "|" + c.remoteID;
 const lastMsg = (c) => c.messages[c.messages.length - 1];
 const lastActivity = (c) => lastMsg(c)?.date ?? 0;
 
+let storageWarned = false;
 function save() {
-  store.set("accounts", state.accounts);
-  store.set("conversations", state.conversations);
-  store.set("deletedChats", state.deletedChats);
-  store.set("contacts", state.contacts);
-  store.set("profile", state.profile);
-  store.set("tasks", state.tasks);
-  store.set("templates", state.templates);
-  store.set("briefing", state.briefing);
+  const ok = ["accounts", "conversations", "deletedChats", "contacts", "profile", "tasks", "templates", "briefing"]
+    .map((key) => store.set(key, state[key])).every(Boolean);
+  if (!ok && !storageWarned) { storageWarned = true; toast("Der Speicher ist voll. Bitte alte Chats löschen, sonst gehen neue Eingaben verloren."); }
 }
 
 // ---------------------------------------------------------------------------
@@ -343,52 +349,6 @@ async function httpJSON(url, { method = "GET", bearer, body, headers = {} } = {}
 // ---------------------------------------------------------------------------
 // Connectors
 // ---------------------------------------------------------------------------
-
-function demoConnector(account) {
-  let delivered = false;
-  return {
-    async connect() {},
-    async fetchUpdates() {
-      if (delivered) return [];
-      delivered = true;
-      const ago = (min) => Date.now() - min * 60000;
-      const m = (id, sender, text, min, out = false) =>
-        ({ id, senderName: out ? "Ich" : sender, text, date: ago(min), isOutgoing: out });
-      const c = (remoteID, platform, title, unread, messages) =>
-        ({ accountID: account.id, remoteID, platform, title, unreadCount: unread, messages });
-      return [
-        c("wa-bauherr", "whatsapp", "Hr. Petersen (Bauherr, Wandsbek)", 2, [
-          m("1", "Hr. Petersen", "Guten Morgen Herr Severyn, wann kommt der Estrichleger nächste Woche?", 190),
-          m("2", "Ich", "Guten Morgen, ich kläre das heute und melde mich.", 180, true),
-          m("3", "Hr. Petersen", "Danke. Außerdem ist im Keller Wasser an der Außenwand – bitte dringend anschauen! Foto schicke ich gleich.", 12),
-          m("4", "Hr. Petersen", "Kann heute noch jemand vorbeikommen?", 10),
-        ]),
-        c("tg-polier", "telegram", "Polier Baustelle Harburg", 1, [
-          m("5", "Andrej (Polier)", "Betonlieferung für Decke EG ist auf Freitag 7:00 verschoben. Pumpe ist bestätigt.", 45),
-        ]),
-        c("mail-architekt", "email", "Architekturbüro Nordlicht", 1, [
-          m("6", "Fr. Jansen", "Sehr geehrter Herr Severyn, anbei die überarbeiteten Ausführungspläne Rev. C. Bitte um Prüfung und Rückmeldung bis Mittwoch, ob die geänderte Wandstärke (24 cm statt 17,5 cm KS) Auswirkungen auf Ihr Angebot hat.", 300),
-        ]),
-        c("sig-lieferant", "signal", "Baustoffhandel Süd", 1, [
-          m("7", "Vertrieb", "Hallo, die Dämmplatten WLG 035 sind leider erst in KW 42 lieferbar. Alternative WLG 032 sofort verfügbar, Aufpreis 8 %. Sollen wir umstellen?", 80),
-        ]),
-        c("ig-anfrage", "instagram", "mueller.renovierung", 1, [
-          m("8", "Familie Müller", "Hallo! Macht ihr auch Badsanierungen in Altona? Ca. 8 m², Wanne raus, bodengleiche Dusche rein. Was kostet sowas ungefähr?", 600),
-        ]),
-      ];
-    },
-    async send(text) {
-      await new Promise((r) => setTimeout(r, 300));
-      return { id: uuid(), senderName: "Ich", text, date: Date.now(), isOutgoing: true };
-    },
-    async sendFile() {
-      await new Promise((r) => setTimeout(r, 300));
-      return uuid();
-    },
-    async download() { throw new Error("Datei nicht mehr verfügbar"); },
-    async markRead() {},
-  };
-}
 
 // Matrix Client-Server API. With mautrix bridges on the homeserver every
 // WhatsApp/Signal/Instagram/… chat appears as a Matrix room.
@@ -617,9 +577,9 @@ function telegramConnector(account) {
         else if (msg.voice) attachment = tgFile(msg.voice, "audio", "Sprachnachricht.ogg", msg.voice.mime_type);
         else if (msg.audio) attachment = tgFile(msg.audio, "audio", msg.audio.file_name || "Audio", msg.audio.mime_type);
         let text = msg.text ?? msg.caption ?? (msg.sticker?.emoji || "");
-        if (/^\/start\b/.test(text)) text = "👋 hat den Chat mit Ihrem Firmen-Bot gestartet.";
-        else if (msg.contact) text = `📇 Kontakt: ${[msg.contact.first_name, msg.contact.last_name].filter(Boolean).join(" ")} ${msg.contact.phone_number || ""}`.trim();
-        else if (msg.location) text = `📍 Standort: https://maps.apple.com/?q=${msg.location.latitude},${msg.location.longitude}`;
+        if (/^\/start\b/.test(text)) text = "(hat den Chat gestartet)";
+        else if (msg.contact) text = `Kontakt: ${[msg.contact.first_name, msg.contact.last_name].filter(Boolean).join(" ")} ${msg.contact.phone_number || ""}`.trim();
+        else if (msg.location) text = `Standort: https://maps.apple.com/?q=${msg.location.latitude},${msg.location.longitude}`;
         if (!text && !attachment) continue;
         const sender = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(" ");
         const key = String(msg.chat.id);
@@ -665,7 +625,7 @@ function connectorFor(account) {
   const key = JSON.stringify(account);
   let entry = connectors.get(account.id);
   if (!entry || entry.key !== key) {
-    const make = { matrix: matrixConnector, telegramBot: telegramConnector, demo: demoConnector }[account.kind];
+    const make = { matrix: matrixConnector, telegramBot: telegramConnector, phone: phoneConnector }[account.kind];
     entry = { key, connector: make(account), connected: false };
     connectors.set(account.id, entry);
   }
@@ -713,9 +673,11 @@ function sortConversations() {
     (a.isPinned !== b.isPinned) ? (a.isPinned ? -1 : 1) : lastActivity(b) - lastActivity(a));
 }
 
-async function refresh() {
-  if (state.refreshing) return;
-  state.refreshing = true;
+let refreshing = null;
+// Callers during a running update share its result.
+const refresh = () => (refreshing ||= fetchAll().finally(() => { refreshing = null; }));
+
+async function fetchAll() {
   const valid = new Set(state.accounts.map((a) => a.id));
   const count = state.conversations.length;
   state.conversations = state.conversations.filter((c) => valid.has(c.accountID));
@@ -742,15 +704,15 @@ async function refresh() {
     sortConversations();
     save();
   }
-  state.refreshing = false;
   view.update();
   if (state.autoTriage && changed.length) triage(changed);
 }
 
 async function sendMessage(id, text) {
   const conversation = state.conversations.find((c) => convID(c) === id);
+  if (isPhoneChat(conversation)) return handOver(conversation, text);
   const account = state.accounts.find((a) => a.id === conversation?.accountID);
-  if (!conversation || !account?.enabled) throw new Error("Konto ist deaktiviert");
+  if (!conversation || !account?.enabled) throw new Error("Diese Verbindung ist ausgeschaltet.");
   const entry = connectorFor(account);
   if (!entry.connected) { await entry.connector.connect(); entry.connected = true; }
   const message = await entry.connector.send(text, conversation);
@@ -764,7 +726,7 @@ async function sendMessage(id, text) {
 async function sendFile(id, original) {
   const conversation = state.conversations.find((c) => convID(c) === id);
   const account = state.accounts.find((a) => a.id === conversation?.accountID);
-  if (!conversation || !account?.enabled) throw new Error("Konto ist deaktiviert");
+  if (!conversation || !account?.enabled) throw new Error("Diese Verbindung ist ausgeschaltet.");
   const file = await prepareUpload(original);
   if (file.size > 50 * 1024 * 1024) throw new Error("Datei ist größer als 50 MB");
   const entry = connectorFor(account);
@@ -819,13 +781,149 @@ function markRead(id) {
 }
 
 // ---------------------------------------------------------------------------
+// Messages through the iPhone's own apps. No server needed: OS keeps the chat,
+// opens WhatsApp/SMS/… with the finished text, the user taps "Senden" there.
+// ---------------------------------------------------------------------------
+
+const phoneDigits = (k) => normalizePhone(k?.phone).replace("+", "");
+const handle = (value) => String(value || "").trim().replace(/^https?:\/\/[^/]+\//, "").replace(/^@/, "").replace(/[/?].*$/, "");
+// E-mails end with the signature unless the text already carries the name.
+const signed = (text) => (text.includes(state.profile.ownerName) || !state.profile.signature ? text : `${text}\n\n${state.profile.signature}`);
+const CHANNELS = {
+  // prefill: the app opens with the text already typed; otherwise the text is copied for pasting.
+  whatsapp: { name: "WhatsApp", prefill: true, ready: (k) => !!phoneDigits(k),
+    href: (k, t) => (isIOS ? `whatsapp://send?phone=${phoneDigits(k)}` : `https://wa.me/${phoneDigits(k)}?`) + `&text=${encodeURIComponent(t)}` },
+  sms: { name: "SMS", prefill: true, ready: (k) => !!phoneDigits(k),
+    href: (k, t) => `sms:+${phoneDigits(k)}${isIOS ? "&" : "?"}body=${encodeURIComponent(t)}` },
+  email: { name: "E-Mail", prefill: true, ready: (k) => /.+@.+\..+/.test(k?.email || ""),
+    href: (k, t) => `mailto:${encodeURIComponent(k.email.trim())}?subject=${encodeURIComponent("Nachricht von " + state.profile.company)}&body=${encodeURIComponent(signed(t))}` },
+  telegram: { name: "Telegram", prefill: true, ready: (k) => !!phoneDigits(k),
+    href: (k, t) => (isIOS ? `tg://resolve?phone=${phoneDigits(k)}&text=` : `https://t.me/+${phoneDigits(k)}?text=`) + encodeURIComponent(t) },
+  signal: { name: "Signal", prefill: false, ready: (k) => !!phoneDigits(k),
+    href: (k) => `${isIOS ? "sgnl" : "https"}://signal.me/#p/+${phoneDigits(k)}` },
+  instagram: { name: "Instagram", prefill: false, ready: (k) => !!handle(k?.instagram), href: (k) => `https://ig.me/m/${encodeURIComponent(handle(k.instagram))}` },
+  facebook: { name: "Messenger", prefill: false, ready: (k) => !!handle(k?.messenger), href: (k) => `https://m.me/${encodeURIComponent(handle(k.messenger))}` },
+};
+const channelsFor = (k) => Object.keys(CHANNELS).filter((id) => CHANNELS[id].ready(k));
+const isPhoneChat = (c) => c?.accountID === PHONE_ID;
+
+// The contact behind a phone chat; the copy in the chat survives deleting the contact.
+const contactOf = (c) => (isPhoneChat(c) ? state.contacts.find((k) => k.id === c.remoteID) || c.contact : null);
+
+function phoneConnector() {
+  return {
+    async connect() {},
+    async fetchUpdates() { return []; },
+    async download() { throw new Error("Datei ist auf diesem Gerät nicht mehr vorhanden"); },
+    async markRead() {},
+  };
+}
+
+// Opens another app. Must run directly inside the tap, otherwise iOS blocks it.
+function launch(href) {
+  if (/^https:/.test(href)) window.open(href, "_blank", "noopener");
+  else location.href = href;
+}
+
+// Copies synchronously (works in every iOS version) and through the modern API.
+function copyText(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.cssText = "position:fixed;top:0;left:0;opacity:0;font-size:16px";
+  document.body.appendChild(ta);
+  ta.select();
+  ta.setSelectionRange(0, text.length);
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { /* use the API below */ }
+  ta.remove();
+  try { navigator.clipboard?.writeText(text).catch(() => {}); ok ||= !!navigator.clipboard; } catch { /* not available */ }
+  return ok;
+}
+
+function pushOutgoing(c, message) {
+  c.messages.push({ id: uuid(), senderName: "Ich", text: "", date: Date.now(), isOutgoing: true, via: c.platform, ...message });
+  Object.assign(c, { unreadCount: 0, priority: "low", aiSummary: null, draft: "" });
+  sortConversations();
+  save();
+}
+
+function handOver(c, text) {
+  const k = contactOf(c), channel = CHANNELS[c.platform];
+  if (!channel?.ready(k)) throw new Error(`Für ${channel?.name || "diesen Weg"} fehlen die Kontaktdaten.`);
+  if (!channel.prefill) copyText(text);
+  pushOutgoing(c, { text });
+  toast(channel.prefill ? `${channel.name} öffnet sich – dort nur noch „Senden“ tippen.` : `Text kopiert – in ${channel.name} einfügen und senden.`);
+  launch(channel.href(k, text));
+}
+
+// Photos and documents go through the iOS share sheet, where the user picks app and contact.
+async function shareToApp(c, list, text) {
+  if (!navigator.canShare?.({ files: list })) throw new Error("Dieses Gerät kann die Datei nicht teilen.");
+  if (text) copyText(text);
+  await navigator.share(text ? { files: list, text } : { files: list });
+  for (const file of list) {
+    const key = uuid();
+    await files.put("local:" + key, file);
+    pushOutgoing(c, { attachment: { kind: kindFor(file.type), name: file.name, mime: file.type, size: file.size, src: { type: "local", key } } });
+  }
+  if (text) pushOutgoing(c, { text });
+}
+
+function ensureContactChat(k, channel) {
+  const id = `${PHONE_ID}|${k.id}`;
+  let c = state.conversations.find((x) => convID(x) === id);
+  if (!c) {
+    c = { accountID: PHONE_ID, remoteID: k.id, platform: channel || channelsFor(k)[0] || "whatsapp", title: contactLabel(k), created: Date.now(),
+      unreadCount: 0, messages: [], isPinned: false, isArchived: false, priority: null, aiSummary: null };
+    state.conversations.push(c);
+    delete state.deletedChats[id];
+  }
+  c.title = contactLabel(k);
+  c.contact = { ...k };
+  if (channel) c.platform = channel;
+  if (!CHANNELS[c.platform]?.ready(k)) c.platform = channelsFor(k)[0] || c.platform;
+  c.isArchived = false;
+  sortConversations();
+  save();
+  return c;
+}
+
+function openContactChat(k, { channel, draft } = {}) {
+  if (!channelsFor(k).length) { toast("Bitte zuerst Telefonnummer oder E-Mail eintragen."); return contactEditor(k); }
+  const c = ensureContactChat(k, channel);
+  if (draft) c.draft = draft;
+  closeSheet();
+  ui.tab = "inbox";
+  render();
+  openChat(convID(c));
+}
+
+// Reads the clipboard; iOS shows its own small "Einsetzen" button first. Falls back to a text field.
+async function pasteText(title, use) {
+  let text = "";
+  try { text = (await navigator.clipboard.readText()).trim(); } catch { /* not allowed */ }
+  if (text) return use(text);
+  const sheet = openSheet(title, `<p class="muted">Ins Feld tippen, gedrückt halten und „Einsetzen“ wählen.</p>
+    <textarea class="note-input" id="paste-box" placeholder="Hier einsetzen …"></textarea>
+    <button class="primary" id="paste-ok">Übernehmen</button>`);
+  $("#paste-box", sheet).focus();
+  $("#paste-ok", sheet).addEventListener("click", () => {
+    const value = $("#paste-box", sheet).value.trim();
+    if (!value) return toast("Das Feld ist noch leer.");
+    closeSheet();
+    use(value);
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Claude (Messages API, called directly from the browser)
 // ---------------------------------------------------------------------------
 
 async function claudeJSON({ system, user, schema, maxTokens = 4000, media = [] }) {
   const apiKey = store.get("anthropicKey", null);
   if (!apiKey) {
-    const err = new Error("KI über Ihr Claude-Abo: im Chat auf ✨ „KI über Claude-Abo“ tippen.");
+    const err = new Error("Die KI läuft über Ihr Claude-Abo: im Chat auf „Antwort mit KI“ tippen.");
     err.missingKey = true;
     throw err;
   }
@@ -1095,14 +1193,17 @@ Verwende als conversation_id die item-id. Nichts erfinden.`;
 // Tasks & calendar
 // ---------------------------------------------------------------------------
 
-function addTask({ text, due = "", conversation_id = "" }) {
-  const exists = state.tasks.some((t) => !t.done && t.text.trim().toLowerCase() === text.trim().toLowerCase());
-  if (exists) return toast("Aufgabe ist schon in der Liste");
-  const c = state.conversations.find((x) => convID(x) === conversation_id);
-  state.tasks.unshift({ id: uuid(), text, due, conversationID: conversation_id, source: c?.title || "", done: false, created: Date.now() });
-  save();
-  updateBadge();
-  toast("✅ Aufgabe gespeichert");
+// Returns whether the task was new.
+function addTask({ text, due = "", conversation_id = "" }, quiet = false) {
+  const exists = state.tasks.some((t) => !t.done && sameText(t.text, text));
+  if (!exists) {
+    const c = state.conversations.find((x) => convID(x) === conversation_id);
+    state.tasks.unshift({ id: uuid(), text: text.trim(), due, conversationID: conversation_id, source: c?.title || "", done: false, created: Date.now() });
+    save();
+    updateBadge();
+  }
+  if (!quiet) toast(exists ? "Diese Aufgabe steht schon in der Liste." : "Aufgabe gespeichert");
+  return !exists;
 }
 
 function formatStart(start) {
@@ -1118,9 +1219,26 @@ function icsEscape(text) {
   return String(text || "").replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\n/g, "\\n");
 }
 
-// Builds an .ics file; iOS offers "Zum Kalender hinzufügen" when it is opened.
+// iPhone calendar through an .ics file, or Google Calendar through its own page.
+function calendarSheet(appt) {
+  if (!appt.start) return toast("Kein Datum erkannt. Bitte im Kalender von Hand eintragen.");
+  const [date, time] = appt.start.split("T");
+  const compact = (d) => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+  const [y, m, day] = date.split("-").map(Number);
+  const [h, min] = (time || "0:0").split(":").map(Number);
+  const start = new Date(y, m - 1, day, h, min);
+  const end = time ? new Date(start.getTime() + (appt.duration_minutes || 60) * 60000) : new Date(y, m - 1, day + 1);
+  const hm = (d) => (time ? `T${String(d.getHours()).padStart(2, "0")}${String(d.getMinutes()).padStart(2, "0")}00` : "");
+  const google = "https://calendar.google.com/calendar/render?" + new URLSearchParams({ action: "TEMPLATE", text: appt.title,
+    dates: `${compact(start)}${hm(start)}/${compact(end)}${hm(end)}`, location: appt.location || "", ctz: "Europe/Berlin" });
+  openSheet("In den Kalender", `<p><b>${esc(appt.title)}</b><br><span class="muted">${esc(formatStart(appt.start))}${appt.location ? " · " + esc(appt.location) : ""}</span></p>
+    <div class="group"><button class="btn-row line" id="cal-ios">${icon("calendar")}<span>iPhone-Kalender</span></button>
+    <a class="btn-row line" href="${esc(google)}" target="_blank" rel="noopener">${icon("calendar")}<span>Google Kalender</span></a></div>`,
+  (e) => { if (e.target.closest("#cal-ios")) addToCalendar(appt); });
+}
+
 function addToCalendar(appt) {
-  if (!appt.start) return toast("Kein Datum erkannt – bitte im Kalender manuell anlegen.");
+  if (!appt.start) return toast("Kein Datum erkannt. Bitte im Kalender von Hand eintragen.");
   const [date, time] = appt.start.split("T");
   const d = date.replace(/-/g, "");
   const pad = (n) => String(n).padStart(2, "0");
@@ -1146,14 +1264,9 @@ function addToCalendar(appt) {
     `DESCRIPTION:${icsEscape(c ? "Aus Chat: " + c.title : "Erstellt mit OS")}`,
     "BEGIN:VALARM", "TRIGGER:-PT30M", "ACTION:DISPLAY", `DESCRIPTION:${icsEscape(appt.title)}`, "END:VALARM",
     "END:VEVENT", "END:VCALENDAR"].filter(Boolean).join("\r\n");
-  const url = URL.createObjectURL(new Blob([ics], { type: "text/calendar" }));
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = (appt.title || "Termin").replace(/[^\wäöüÄÖÜß -]/g, "").slice(0, 40) + ".ics";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  const name = ((appt.title || "Termin").replace(/[^\wäöüÄÖÜß -]/g, "").trim().slice(0, 40) || "Termin") + ".ics";
+  if (isIOS && isStandalone) return shareFile(name, ics, "text/calendar"); // no downloads in home-screen apps
+  downloadFile(new File([ics], name, { type: "text/calendar" }));
 }
 
 // ---------------------------------------------------------------------------
@@ -1167,7 +1280,7 @@ function openSheet(title, html, onClick) {
   el.innerHTML = `<div class="sheet-backdrop"></div>
     <div class="sheet" role="dialog" aria-label="${esc(title)}">
       <div class="sheet-grip"></div>
-      <div class="sheet-head"><b>${esc(title)}</b><button class="icon-btn" data-close>Fertig</button></div>
+      <div class="sheet-head"><b>${esc(title)}</b><button class="icon-btn text" data-close>Schließen</button></div>
       <div class="sheet-body">${html}</div>
     </div>`;
   el.addEventListener("click", (e) => {
@@ -1188,9 +1301,9 @@ function closeSheet() {
 // Renders summary/tasks/appointments with action buttons; shared by chat analysis and briefing.
 function actionListHTML({ tasks = [], appointments = [] }) {
   const t = tasks.map((x, i) => `<div class="action-item"><div><div>${esc(x.text)}</div>${x.due ? `<div class="muted">fällig ${esc(formatStart(x.due))}</div>` : ""}</div>
-      <button class="pill" data-task="${i}">＋ Aufgabe</button></div>`).join("");
+      <button class="pill" data-task="${i}">Speichern</button></div>`).join("");
   const a = appointments.map((x, i) => `<div class="action-item"><div><div>${esc(x.title)}</div><div class="muted">${esc(formatStart(x.start))}${x.location ? " · " + esc(x.location) : ""}</div></div>
-      <button class="pill" data-appt="${i}">📅 Kalender</button></div>`).join("");
+      <button class="pill" data-appt="${i}">Kalender</button></div>`).join("");
   return (t ? `<div class="sheet-sec">Aufgaben</div>${t}` : "") + (a ? `<div class="sheet-sec">Termine</div>${a}` : "")
     + (!t && !a ? `<p class="muted">Keine offenen Aufgaben oder Termine erkannt.</p>` : "");
 }
@@ -1198,15 +1311,15 @@ function actionListHTML({ tasks = [], appointments = [] }) {
 function handleActionClick(e, data) {
   const task = e.target.closest("[data-task]");
   const appt = e.target.closest("[data-appt]");
-  if (task) { addTask(data.tasks[+task.dataset.task]); task.disabled = true; task.textContent = "✓ gespeichert"; }
+  if (task) { addTask(data.tasks[+task.dataset.task]); task.disabled = true; task.textContent = "Gespeichert"; }
   if (appt) addToCalendar(data.appointments[+appt.dataset.appt]);
 }
 
 async function analyzeChat() {
   const c = currentChat();
   if (!c) return;
-  if (!hasKey()) return openSubscriptionAssistant(c, "actions");
-  const sheet = openSheet("Zusammenfassung & Aktionen", `<div class="thinking">⏳ Die KI liest den Chat …</div>`);
+  if (!hasKey()) return actionsWithKI(c);
+  const sheet = openSheet("Aufgaben und Termine", `<div class="thinking">Die KI liest den Chat …</div>`);
   try {
     const data = await assistant.analyze(c);
     if (!document.body.contains(sheet)) return;
@@ -1220,7 +1333,7 @@ async function analyzeChat() {
 function editNote() {
   const c = currentChat();
   if (!c) return;
-  const sheet = openSheet("Notiz zum Kontakt", `
+  const sheet = openSheet("Notiz zum Chat", `
     <p class="muted">Die KI berücksichtigt diese Notiz bei jedem Vorschlag, z. B. Bauvorhaben, Auftragsnummer, Ansprechpartner, Besonderheiten.</p>
     <textarea class="note-input" id="note-input" placeholder="z. B. EFH Wandsbek, Auftrag 2026-114, Bauherr bevorzugt Anrufe vormittags">${esc(c.note || "")}</textarea>
     <button class="primary" id="note-save">Speichern</button>`);
@@ -1237,118 +1350,90 @@ function editNote() {
 // Removes a chat from OS. It reappears only if the contact writes again.
 function deleteChat(id) {
   const c = state.conversations.find((x) => convID(x) === id);
-  if (!c || !confirm(`Chat „${c.title}“ aus OS löschen?\n\nSchreibt der Kontakt erneut, erscheint der Chat wieder.`)) return false;
+  const effect = isPhoneChat(c) ? "In WhatsApp und den anderen Apps ändert sich nichts." : "Schreibt der Kontakt erneut, erscheint der Chat wieder.";
+  if (!c || !confirm(`Chat „${c.title}“ aus OS löschen?\n\n${effect}`)) return false;
   state.conversations = state.conversations.filter((x) => x !== c);
-  state.deletedChats[id] = Math.max(Date.now(), lastActivity(c));
+  if (!isPhoneChat(c)) state.deletedChats[id] = Math.max(Date.now(), lastActivity(c));
   save();
   toast("Chat gelöscht");
   return true;
 }
 
-// --- New chat / invite a contact ---------------------------------------------
+// --- Contacts: phone numbers, invitation, new message -------------------------
 
-// "0171 123 45-67" -> "+491711234567"; keeps international numbers.
+// "0171 123 45-67" -> "+491711234567"; keeps international numbers, "" when no area code is recognisable.
 function normalizePhone(raw) {
-  let p = String(raw || "").replace(/[^\d+]/g, "");
+  let p = String(raw || "").replace(/\(0\)/g, "").replace(/[^\d+]/g, "");
   if (p.startsWith("00")) p = "+" + p.slice(2);
   else if (p.startsWith("0")) p = "+49" + p.slice(1);
-  else if (p && !p.startsWith("+")) p = "+" + p;
-  return p.length >= 8 ? p : "";
+  else if (/^49\d{8,}$/.test(p)) p = "+" + p;
+  else if (/^1[5-7]\d{8,9}$/.test(p)) p = "+49" + p;
+  return /^\+\d{7,15}$/.test(p) ? p : "";
 }
 
 function inviteText(name) {
   const p = state.profile;
   const bot = state.accounts.filter((a) => a.kind === "telegramBot" && a.enabled).map((a) => botLink(a.id)).find(Boolean);
   const hello = name ? `Guten Tag ${name},` : "Guten Tag,";
-  const how = bot ? `\n\nSie erreichen uns ab sofort auch über Telegram: ${bot}\nLink öffnen und auf „Starten“ tippen – dann können Sie uns dort Nachrichten, Fotos und Dokumente schicken.` : "";
-  return `${hello}\n\nhier ist ${p.ownerName}, ${p.role} der ${p.company}. Bitte speichern Sie meine Nummer ${p.phone}.${how}\n\nMit freundlichen Grüßen\n${p.ownerName}\n${p.company}`;
+  const how = bot ? `\n\nSie erreichen uns auch über Telegram: ${bot}\nLink öffnen und auf „Starten“ tippen – dann können Sie uns dort Nachrichten, Fotos und Dokumente schicken.` : "";
+  return `${hello}\n\nhier ist ${p.ownerName}, ${p.role} der ${p.company}. Bitte speichern Sie meine Nummer: ${p.phone}.${how}\n\nMit freundlichen Grüßen\n${p.ownerName}\n${p.company}`;
 }
 
-function newChatSheet(prefill = {}) {
-  const matrix = state.accounts.find((a) => a.kind === "matrix" && a.enabled);
-  const telegram = state.accounts.find((a) => a.kind === "telegramBot" && a.enabled);
-  const bot = telegram && botLink(telegram.id);
-  const saved = state.contacts.map((k, i) => `<div class="action-item"><div><div>${esc(k.name || k.phone)}</div><div class="muted">${esc([k.phone, k.email].filter(Boolean).join(" · "))}</div></div>
-      <button class="pill" data-pick="${i}">Wählen</button><button class="pill" data-forget="${i}" title="Kontakt löschen">✕</button></div>`).join("");
-  const sheet = openSheet("Neuer Chat / Kontakt einladen", `
-    <div class="group">
-      <div class="field"><label>Name</label><input id="nc-name" autocomplete="name" placeholder="z. B. Hr. Petersen" value="${esc(prefill.name || "")}"></div>
-      <div class="field"><label>Telefon</label><input id="nc-phone" type="tel" autocomplete="tel" inputmode="tel" placeholder="0171 1234567" value="${esc(prefill.phone || "")}"></div>
-      <div class="field"><label>E-Mail</label><input id="nc-mail" type="email" autocomplete="email" autocapitalize="off" placeholder="optional" value="${esc(prefill.email || "")}"></div>
-    </div>
-    <div class="sheet-sec">Direkt schreiben</div>
-    ${matrix ? `<button class="sheet-btn" data-nc="bridge-wa">🟢 WhatsApp-Chat in OS starten</button>
-    <button class="sheet-btn" data-nc="bridge-signal">🔵 Signal-Chat in OS starten</button>` : ""}
-    <button class="sheet-btn" data-nc="wa">🟢 In WhatsApp öffnen</button>
-    <button class="sheet-btn" data-nc="sms">💬 SMS schreiben</button>
-    <button class="sheet-btn" data-nc="tel">📞 Anrufen</button>
-    <div class="sheet-sec">Einladen${bot ? " zum Telegram-Firmen-Bot" : ""}</div>
-    <button class="sheet-btn" data-nc="inv-wa">🟢 Einladung per WhatsApp</button>
-    <button class="sheet-btn" data-nc="inv-sms">💬 Einladung per SMS</button>
-    <button class="sheet-btn" data-nc="inv-mail">✉️ Einladung per E-Mail</button>
-    <button class="sheet-btn" data-nc="inv-share">📤 Einladung teilen / kopieren</button>
-    <div class="footer">${bot ? `Telegram erlaubt Bots nicht, jemanden zuerst anzuschreiben. Der Kontakt öffnet ${esc(bot)} und tippt „Starten“ – danach erscheint der Chat automatisch hier im Posteingang.`
-      : telegram ? "Der Telegram-Bot ist noch nicht verbunden – unter „Konten“ den Status prüfen." : "Tipp: Mit einem Telegram-Firmen-Bot (Konten → ＋ Telegram Bot) enthält die Einladung einen Link, über den Kunden Ihnen direkt in OS schreiben."}</div>
-    ${saved ? `<div class="sheet-sec">Gespeicherte Kontakte</div>${saved}` : ""}`,
-  async (e) => {
-    const pick = e.target.closest("[data-pick]");
-    const forget = e.target.closest("[data-forget]");
-    const act = e.target.closest("[data-nc]")?.dataset.nc;
-    if (pick) return newChatSheet(state.contacts[+pick.dataset.pick]);
-    if (forget) { state.contacts.splice(+forget.dataset.forget, 1); save(); return newChatSheet(); }
-    if (!act) return;
-    const name = $("#nc-name", sheet).value.trim();
-    const phone = normalizePhone($("#nc-phone", sheet).value);
-    const email = $("#nc-mail", sheet).value.trim();
-    const needsPhone = !["inv-mail", "inv-share"].includes(act);
-    if (needsPhone && !phone) return toast("Bitte eine gültige Telefonnummer eintippen.");
-    if (act === "inv-mail" && !email) return toast("Bitte eine E-Mail-Adresse eintippen.");
-    // Remember the contact for next time.
-    const contact = (name || phone || email) ? upsertContact({ name, phone, email }) : { name, phone };
-    const digits = phone.replace("+", "");
-    const text = inviteText(name);
-    const go = (href) => { location.href = href; };
-    if (act === "wa") go(`https://wa.me/${digits}`);
-    if (act === "sms") go(`sms:${phone}`);
-    if (act === "tel") phoneCall(contact);
-    if (act === "inv-wa") go(`https://wa.me/${digits}?text=${encodeURIComponent(text)}`);
-    if (act === "inv-sms") go(`sms:${phone}&body=${encodeURIComponent(text)}`);
-    if (act === "inv-mail") go(`mailto:${encodeURIComponent(email)}?subject=${encodeURIComponent("Kontakt " + state.profile.company)}&body=${encodeURIComponent(text)}`);
-    if (act === "inv-share") {
-      if (navigator.share) { try { await navigator.share({ title: "Einladung", text }); return; } catch (err) { if (err.name === "AbortError") return; } }
-      try { await navigator.clipboard.writeText(text); toast("Einladung kopiert – im Messenger einfügen."); } catch { toast("Kopieren nicht möglich"); }
-    }
-    if (act === "bridge-wa" || act === "bridge-signal") {
-      const whats = act === "bridge-wa";
-      closeSheet();
-      toast(`⏳ Starte ${whats ? "WhatsApp" : "Signal"}-Chat mit ${name || phone} …`);
-      try {
-        const entry = connectorFor(matrix);
-        if (!entry.connected) { await entry.connector.connect(); entry.connected = true; }
-        await entry.connector.startBridge(whats ? "whatsappbot" : "signalbot", "pm " + phone);
-        setTimeout(refresh, 3000);
-        toast("Der Chat erscheint in wenigen Sekunden im Posteingang.");
-      } catch (error) {
-        toast(error.message);
-      }
-    }
+// Choose a contact (or create one) and write.
+function newChatSheet() {
+  if (!state.contacts.length) return contactEditor({}, { thenChat: true });
+  const sheet = openSheet("Neue Nachricht", `
+    <button class="sheet-btn accent" data-new>${icon("userplus")} Neuer Kontakt</button>
+    <input class="search on-sheet" id="nc-search" type="search" placeholder="Name, Firma oder Nummer">
+    <div id="nc-list"></div>`,
+  (e) => {
+    if (e.target.closest("[data-new]")) return contactEditor({}, { thenChat: true });
+    const row = e.target.closest("[data-pick]");
+    if (row) openContactChat(state.contacts.find((k) => k.id === row.dataset.pick));
   });
+  const fill = () => {
+    $("#nc-list", sheet).innerHTML = findContacts($("#nc-search", sheet).value).slice(0, 60).map((k) => `
+      <button class="pick-row" data-pick="${esc(k.id)}">${contactAvatar(k)}<span><b>${esc(contactLabel(k))}</b><small>${esc(contactDetail(k))}</small></span></button>`).join("")
+      || `<p class="muted">Kein Kontakt gefunden.</p>`;
+  };
+  $("#nc-search", sheet).addEventListener("input", fill);
+  fill();
+}
+
+// With an own Matrix server the chat runs completely inside OS.
+async function startBridgeChat(account, k, bot, name) {
+  closeSheet();
+  toast(`Starte ${name}-Chat mit ${contactLabel(k)} …`);
+  try {
+    const entry = connectorFor(account);
+    if (!entry.connected) { await entry.connector.connect(); entry.connected = true; }
+    await entry.connector.startBridge(bot, "pm " + normalizePhone(k.phone));
+    setTimeout(refresh, 3000);
+    toast("Der Chat erscheint in wenigen Sekunden unter „Chats“.");
+  } catch (error) { toast(error.message); }
 }
 
 // ---------------------------------------------------------------------------
 // Contacts & calls
 // ---------------------------------------------------------------------------
 
-const initials = (name) => (String(name || "?").replace(/^(Hr\.|Fr\.|Herr|Frau|Dr\.)\s+/i, "").split(/\s+/).filter(Boolean)
-  .slice(0, 2).map((w) => w[0]).join("") || "?").toUpperCase();
-const contactAvatar = (k) => `<div class="avatar" style="background:${k.color || "var(--accent)"}">${esc(initials(k.name || k.phone))}</div>`;
+const initials = (name) => (String(name || "?").replace(/^(Hr\.|Fr\.|Herr|Frau|Dr\.)\s+/i, "").split(/\s+/).filter((w) => /[\p{L}\d]/u.test(w))
+  .slice(0, 2).map((w) => w.match(/[\p{L}\d]/u)[0]).join("") || "?").toUpperCase();
+const AVATAR_COLORS = ["#b3261e", "#1f5fc9", "#1b7f4b", "#8a4fbf", "#b25e00", "#00707a", "#a03468", "#4d5b7c"];
+const avatarColor = (text) => AVATAR_COLORS[[...String(text)].reduce((n, ch) => (n * 31 + ch.codePointAt(0)) >>> 0, 7) % AVATAR_COLORS.length];
+const contactAvatar = (k) => `<div class="avatar" style="background:${avatarColor(contactLabel(k))}">${esc(initials(k.name || k.company || "#"))}</div>`;
 // Display only: "+491715551234" -> "+49 171 5551234" (mobile) / "+49 40 1234567" (Hamburg).
 const fmtPhone = (p) => String(p || "").replace(/^\+49(1\d{2}|40|30|89|69|\d{3})(\d+)$/, "+49 $1 $2");
-const contactLabel = (k) => k.name || k.phone || k.email || "Ohne Namen";
+const contactLabel = (k) => k.name || k.company || fmtPhone(k.phone) || k.email || "Ohne Namen";
+const contactDetail = (k) => [k.name ? k.company : "", fmtPhone(k.phone)].filter(Boolean).join(" · ") || k.email || "";
 const sameText = (a, b) => String(a || "").trim().toLowerCase() === String(b || "").trim().toLowerCase();
 
-// Older builds stored contacts without ids.
-for (const k of state.contacts) k.id ??= uuid();
+function findContacts(query) {
+  const q = String(query || "").trim().toLowerCase();
+  const digits = q.replace(/\D/g, "").replace(/^0+/, "");
+  return state.contacts.filter((k) => !q || [k.name, k.company, k.email, k.note].some((v) => (v || "").toLowerCase().includes(q))
+    || (digits.length > 2 && (k.phone || "").replace(/\D/g, "").includes(digits)));
+}
 
 function sortContacts() {
   state.contacts.sort((a, b) => contactLabel(a).localeCompare(contactLabel(b), "de", { sensitivity: "base" }));
@@ -1356,8 +1441,9 @@ function sortContacts() {
 
 // Adds or merges (same phone or e-mail) and returns the stored contact.
 function upsertContact(data) {
-  const clean = { ...data, name: (data.name || "").trim(), company: (data.company || "").trim(), phone: normalizePhone(data.phone) || (data.phone || "").trim(),
-    email: (data.email || "").trim(), note: (data.note || "").trim() };
+  const text = (key) => String(data[key] || "").trim();
+  const clean = { ...data, name: text("name"), company: text("company"), phone: normalizePhone(data.phone) || text("phone"),
+    email: text("email"), instagram: handle(data.instagram), messenger: handle(data.messenger), note: text("note") };
   let k = clean.id && state.contacts.find((x) => x.id === clean.id);
   if (k) Object.assign(k, clean); // edited in the form: take every field as typed
   else {
@@ -1365,6 +1451,8 @@ function upsertContact(data) {
     if (k) Object.assign(k, Object.fromEntries(Object.entries(clean).filter(([key, v]) => v && key !== "id")));
     else { k = { ...clean, id: uuid() }; state.contacts.push(k); }
   }
+  const chat = state.conversations.find((c) => isPhoneChat(c) && c.remoteID === k.id);
+  if (chat) Object.assign(chat, { title: contactLabel(k), contact: { ...k } });
   sortContacts();
   save();
   return k;
@@ -1377,9 +1465,6 @@ function deleteContact(k) {
   toast("Kontakt gelöscht");
   return true;
 }
-
-const chatForContact = (k) => state.conversations.find((c) => sameText(c.title, k.name))
-  || state.conversations.find((c) => k.name && c.title.toLowerCase().includes(k.name.toLowerCase()));
 
 // --- vCard (iPhone Kontakte → Teilen → .vcf) --------------------------------
 
@@ -1413,41 +1498,49 @@ function toVCard(k) {
     k.note && `NOTE:${e(k.note)}`, "END:VCARD"].filter(Boolean).join("\r\n");
 }
 
+function downloadFile(file) {
+  const a = Object.assign(document.createElement("a"), { href: URL.createObjectURL(file), download: file.name });
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+
 async function shareFile(name, text, type) {
   const file = new File([text], name, { type });
   if (navigator.canShare?.({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: name }); return; } catch (e) { if (e.name === "AbortError") return; }
+    try { await navigator.share({ files: [file] }); return; } catch (e) { if (e.name === "AbortError") return; }
   }
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(file);
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  downloadFile(file);
 }
 
-async function importContacts() {
-  // Contact Picker (where Safari offers it) – otherwise a .vcf file from the Kontakte app.
-  if (navigator.contacts?.select) {
-    try {
-      const picked = await navigator.contacts.select(["name", "tel", "email"], { multiple: true });
-      picked.forEach((p) => upsertContact({ name: p.name?.[0], phone: p.tel?.[0], email: p.email?.[0] }));
-      toast(`${picked.length} Kontakt(e) übernommen`);
-      return render();
-    } catch (e) { if (e.name === "AbortError") return; }
-  }
-  const input = document.createElement("input");
-  input.type = "file";
-  input.accept = ".vcf,text/vcard,text/x-vcard";
-  input.addEventListener("change", async () => {
-    const file = input.files?.[0];
-    if (!file) return;
-    const cards = parseVCards(await file.text());
-    if (!cards.length) return toast("Keine Kontakte in der Datei gefunden");
-    cards.forEach(upsertContact);
-    toast(`✓ ${cards.length} Kontakt(e) importiert`);
-    render();
-  });
+function pickFile(accept, use) {
+  $("#file-pick")?.remove();
+  const input = Object.assign(document.createElement("input"), { type: "file", id: "file-pick", accept, multiple: true, hidden: true });
+  input.addEventListener("change", () => { if (input.files.length) use([...input.files]); });
+  document.body.appendChild(input); // Safari only reports the choice for inputs inside the page
   input.click();
+}
+
+function importContacts() {
+  const sheet = openSheet("Kontakte importieren", `
+    <ol class="how">
+      <li>Die App <b>Kontakte</b> öffnen und oben links auf <b>Listen</b> tippen.</li>
+      <li><b>Alle Kontakte</b> gedrückt halten, <b>Exportieren</b> wählen und <b>In Dateien sichern</b> tippen.</li>
+      <li>Zurück in OS auf den Knopf tippen und die Datei auswählen.</li></ol>
+    <button class="primary" id="imp-file">Datei auswählen</button>
+    <p class="muted">Einzelne Kontakte gehen genauso: Kontakt öffnen, „Kontakt teilen“, „In Dateien sichern“. Doppelte Nummern werden zusammengeführt.</p>`);
+  $("#imp-file", sheet).addEventListener("click", () => pickFile(".vcf,text/vcard,text/x-vcard", async (list) => {
+    const cards = (await Promise.all(list.map((f) => f.text()))).flatMap(parseVCards);
+    if (!cards.length) return toast("In der Datei sind keine Kontakte.");
+    const before = state.contacts.length;
+    cards.forEach(upsertContact);
+    const added = state.contacts.length - before;
+    closeSheet();
+    ui.tab = "contacts";
+    render();
+    toast(`${added} neue Kontakte${cards.length > added ? `, ${cards.length - added} aktualisiert` : ""}`);
+  }));
 }
 
 // --- Call log ----------------------------------------------------------------
@@ -1459,112 +1552,97 @@ function logCall(entry) {
   if (ui.tab === "calls" && !ui.chatID) view.update?.();
 }
 
-const CALL_KINDS = { phone: ["📞", "Telefon"], audio: ["🎧", "Sprachanruf (Internet)"], video: ["📹", "Videoanruf"], whatsapp: ["🟢", "WhatsApp"] };
+const CALL_KINDS = { phone: ["phone", "Telefon"], audio: ["phone", "Internetanruf"], video: ["video", "Videoanruf"] };
 
 function phoneCall(k) {
-  const phone = normalizePhone(k.phone);
-  if (!phone) return toast("Keine Telefonnummer hinterlegt");
-  logCall({ kind: "phone", name: contactLabel(k), contactID: k.id, number: phone });
-  location.href = "tel:" + phone;
-}
-
-// Internet call with a contact: via the chat when there is one, otherwise the link goes out by WhatsApp/SMS/E-Mail.
-function internetCall(k, audioOnly) {
-  const c = chatForContact(k);
-  if (c) return startCall(c, { audioOnly });
-  const url = newRoomURL();
-  const text = `${audioOnly ? "📞 Anruf" : "📹 Videoanruf"} von ${state.profile.ownerName} (${state.profile.company}) – jetzt beitreten:\n${url}\nEinfach antippen, keine App und kein Konto nötig.`;
-  const phone = normalizePhone(k.phone), digits = phone.replace("+", "");
-  openSheet(`${audioOnly ? "Sprachanruf" : "Videoanruf"} · ${contactLabel(k)}`, `
-    <p class="muted">${esc(contactLabel(k))} bekommt einen Link – ein Tipp genügt, ohne App. Wie soll der Link gesendet werden?</p>
-    ${phone ? `<button class="sheet-btn" data-via="wa">🟢 Per WhatsApp senden &amp; Anruf starten</button>
-    <button class="sheet-btn" data-via="sms">💬 Per SMS senden &amp; Anruf starten</button>` : ""}
-    ${k.email ? `<button class="sheet-btn" data-via="mail">✉️ Per E-Mail senden &amp; Anruf starten</button>` : ""}
-    <button class="sheet-btn" data-via="share">🔗 Link teilen / kopieren &amp; Anruf starten</button>`,
-  async (e) => {
-    const via = e.target.closest("[data-via]")?.dataset.via;
-    if (!via) return;
-    closeSheet();
-    if (via === "wa") window.open(`https://wa.me/${digits}?text=${encodeURIComponent(text)}`, "_blank", "noopener");
-    if (via === "sms") { const a = document.createElement("a"); a.href = `sms:${phone}&body=${encodeURIComponent(text)}`; a.click(); }
-    if (via === "mail") { const a = document.createElement("a"); a.href = `mailto:${encodeURIComponent(k.email)}?subject=${encodeURIComponent("Videoanruf " + state.profile.company)}&body=${encodeURIComponent(text)}`; a.click(); }
-    if (via === "share") {
-      try { await navigator.clipboard.writeText(text); toast("Link kopiert"); } catch { /* shown in call bar */ }
-    }
-    joinCall(url, { audioOnly, contact: k });
-  });
+  // Short numbers such as 110 or a switchboard extension are dialled as typed.
+  const number = normalizePhone(k.phone) || String(k.phone || "").replace(/[^\d*#]/g, "");
+  if (!number) return toast("Keine Telefonnummer hinterlegt");
+  logCall({ kind: "phone", name: k.name || k.company || "", contactID: k.id || null, number });
+  launch("tel:" + number);
 }
 
 // --- Contact detail & editor --------------------------------------------------
 
 function contactSheet(k) {
-  const phone = normalizePhone(k.phone), digits = phone.replace("+", "");
-  const chat = chatForContact(k);
+  const phone = normalizePhone(k.phone);
+  const matrix = phone && state.accounts.find((a) => a.kind === "matrix" && a.enabled);
   const recent = state.calls.filter((x) => x.contactID === k.id).slice(0, 5);
-  const act = (key, icon, label, on = true) => `<button class="qa" data-ka="${key}" ${on ? "" : "disabled"}><span>${icon}</span>${label}</button>`;
-  openSheet(contactLabel(k), `
-    <div class="contact-head">${contactAvatar(k)}<div><b>${esc(contactLabel(k))}</b>${k.company ? `<div class="muted">${esc(k.company)}</div>` : ""}</div></div>
+  const act = (key, name, label, on = true) => `<button class="qa" data-ka="${key}" ${on ? "" : "disabled"}>${icon(name)}${label}</button>`;
+  openSheet("Kontakt", `
+    <div class="contact-head">${contactAvatar(k)}<div><b>${esc(contactLabel(k))}</b>${k.name && k.company ? `<div class="muted">${esc(k.company)}</div>` : ""}</div></div>
     <div class="qa-row">
-      ${act("tel", "📞", "Anrufen", !!phone)}${act("video", "📹", "Video")}${act("audio", "🎧", "Internet")}${act("chat", "💬", "Nachricht")}
+      ${act("chat", "chat", "Nachricht", channelsFor(k).length > 0)}${act("tel", "phone", "Anrufen", !!k.phone)}${act("video", "video", "Video", channelsFor(k).length > 0)}${act("edit", "edit", "Bearbeiten")}
     </div>
     <div class="group">
-      ${phone ? `<button class="btn-row" data-ka="tel">📞 ${esc(fmtPhone(phone))}</button>` : ""}
-      ${phone ? `<button class="btn-row" data-ka="wa">🟢 WhatsApp</button><button class="btn-row" data-ka="sms">💬 SMS</button>` : ""}
-      ${k.email ? `<button class="btn-row" data-ka="mail">✉️ ${esc(k.email)}</button>` : ""}
-      ${chat ? `<button class="btn-row" data-ka="open">📥 Chat in OS öffnen</button>` : ""}
+      ${channelsFor(k).map((id) => `<button class="btn-row line" data-channel="${id}">${channelDot(id)}<span>${CHANNELS[id].name}</span><small>${esc(id === "email" ? k.email : id === "instagram" ? "@" + handle(k.instagram) : id === "facebook" ? handle(k.messenger) : fmtPhone(phone))}</small></button>`).join("")
+        || `<div class="field muted">Noch keine Nummer oder E-Mail eingetragen.</div>`}
     </div>
-    ${k.note ? `<div class="sheet-sec">Notiz</div><p>${esc(k.note)}</p>` : ""}
-    ${recent.length ? `<div class="sheet-sec">Letzte Anrufe</div>${recent.map((x) => `<div class="muted">${CALL_KINDS[x.kind]?.[0] || "📞"} ${esc(timeLabel(x.at))}${x.minutes ? ` · ${x.minutes} Min.` : ""}</div>`).join("")}` : ""}
+    ${matrix ? `<div class="sheet-sec">Über Ihren Server, komplett in OS</div><div class="group">
+      <button class="btn-row" data-bridge="whatsappbot" data-name="WhatsApp">WhatsApp-Chat starten</button><button class="btn-row" data-bridge="signalbot" data-name="Signal">Signal-Chat starten</button></div>` : ""}
+    ${k.note ? `<div class="sheet-sec">Notiz</div><p class="pre">${esc(k.note)}</p>` : ""}
+    ${recent.length ? `<div class="sheet-sec">Letzte Anrufe</div>${recent.map((x) => `<div class="muted">${esc(timeLabel(x.at))} · ${CALL_KINDS[x.kind]?.[1] || "Telefon"}</div>`).join("")}` : ""}
     <div class="sheet-sec">Mehr</div>
-    <button class="sheet-btn" data-ka="invite">📨 Einladen (WhatsApp, SMS, E-Mail)</button>
-    <button class="sheet-btn" data-ka="edit">✏️ Kontakt bearbeiten</button>
-    <button class="sheet-btn" data-ka="vcf">📇 In iPhone-Kontakte sichern / teilen</button>
-    <button class="sheet-btn danger" data-ka="delete">🗑 Kontakt löschen</button>`,
+    <div class="group">
+      <button class="btn-row line" data-ka="invite">${icon("share")}<span>Einladung mit meinen Kontaktdaten schreiben</span></button>
+      <button class="btn-row line" data-ka="vcf">${icon("users")}<span>In iPhone-Kontakte sichern</span></button>
+      <button class="btn-row line danger" data-ka="delete">${icon("trash")}<span>Kontakt löschen</span></button>
+    </div>`,
   (e) => {
+    const channel = e.target.closest("[data-channel]")?.dataset.channel;
+    if (channel) return openContactChat(k, { channel });
+    const bridge = e.target.closest("[data-bridge]");
+    if (bridge) return startBridgeChat(matrix, k, bridge.dataset.bridge, bridge.dataset.name);
     const a = e.target.closest("[data-ka]")?.dataset.ka;
-    if (!a) return;
-    if (a === "tel") return phoneCall(k);
-    if (a === "video" || a === "audio") { closeSheet(); return internetCall(k, a === "audio"); }
-    if (a === "wa") { if (!digits) return toast("Keine Telefonnummer hinterlegt"); logCall({ kind: "whatsapp", name: contactLabel(k), contactID: k.id, number: phone }); return window.open(`https://wa.me/${digits}`, "_blank", "noopener"); }
-    if (a === "sms") { location.href = "sms:" + phone; return; }
-    if (a === "mail") { location.href = "mailto:" + k.email; return; }
-    if (a === "open" || (a === "chat" && chat)) { closeSheet(); ui.tab = "inbox"; render(); return openChat(convID(chat)); }
-    if (a === "chat" || a === "invite") return newChatSheet(k);
-    if (a === "edit") return contactEditor(k);
-    if (a === "vcf") return shareFile(`${contactLabel(k).replace(/[^\wäöüÄÖÜß .-]/g, "")}.vcf`, toVCard(k), "text/vcard");
-    if (a === "delete" && deleteContact(k)) { closeSheet(); render(); }
+    if (a === "tel") phoneCall(k);
+    if (a === "chat") openContactChat(k);
+    if (a === "video") callSheet({ k });
+    if (a === "edit") contactEditor(k);
+    if (a === "invite") openContactChat(k, { draft: inviteText(k.name) });
+    if (a === "vcf") shareFile(`${contactLabel(k).replace(/[^\wäöüÄÖÜß .-]/g, "")}.vcf`, toVCard(k), "text/vcard");
+    if (a === "delete" && deleteContact(k)) rerender();
   });
 }
 
-function contactEditor(k = {}) {
+function contactEditor(k = {}, { thenChat = false } = {}) {
   const isNew = !k.id;
+  const field = (id, label, value, attrs) => `<div class="field"><label for="${id}">${label}</label><input id="${id}" value="${esc(value || "")}" ${attrs}></div>`;
   const sheet = openSheet(isNew ? "Neuer Kontakt" : "Kontakt bearbeiten", `
     <div class="group">
-      <div class="field"><label>Name</label><input id="ce-name" autocomplete="name" placeholder="Vor- und Nachname" value="${esc(k.name || "")}"></div>
-      <div class="field"><label>Firma</label><input id="ce-company" autocomplete="organization" placeholder="optional" value="${esc(k.company || "")}"></div>
-      <div class="field"><label>Telefon</label><input id="ce-phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="0171 1234567" value="${esc(k.phone || "")}"></div>
-      <div class="field"><label>E-Mail</label><input id="ce-email" type="email" autocapitalize="off" autocomplete="email" placeholder="optional" value="${esc(k.email || "")}"></div>
-      <div class="field"><textarea id="ce-note" placeholder="Notiz, z. B. Bauvorhaben, Auftragsnummer, erreichbar vormittags">${esc(k.note || "")}</textarea></div>
+      ${field("ce-name", "Name", k.name, `autocomplete="off" placeholder="Vor- und Nachname"`)}
+      ${field("ce-phone", "Telefon", fmtPhone(k.phone), `type="tel" inputmode="tel" autocomplete="off" placeholder="0171 1234567"`)}
+      ${field("ce-company", "Firma", k.company, `autocomplete="off" placeholder="optional"`)}
+      ${field("ce-email", "E-Mail", k.email, `type="email" autocapitalize="off" autocomplete="off" placeholder="optional"`)}
     </div>
-    <button class="primary" id="ce-save">Speichern</button>
-    ${isNew ? "" : `<button class="sheet-btn danger center" id="ce-delete">🗑 Kontakt löschen</button>`}`);
+    <details class="more-fields" ${k.instagram || k.messenger || k.note ? "open" : ""}><summary>Instagram, Messenger, Notiz</summary>
+    <div class="group">
+      ${field("ce-insta", "Instagram", k.instagram, `autocapitalize="off" autocorrect="off" placeholder="Benutzername"`)}
+      ${field("ce-fb", "Messenger", k.messenger, `autocapitalize="off" autocorrect="off" placeholder="Benutzername"`)}
+      <div class="field"><textarea id="ce-note" placeholder="Notiz, z. B. Bauvorhaben, Auftragsnummer, erreichbar vormittags">${esc(k.note || "")}</textarea></div>
+    </div></details>
+    <button class="primary" id="ce-save">${thenChat ? "Speichern und schreiben" : "Speichern"}</button>
+    ${isNew ? `<button class="sheet-btn center" id="ce-import">Vom iPhone importieren</button>` : `<button class="sheet-btn danger center" id="ce-delete">Kontakt löschen</button>`}`);
   $("#ce-name", sheet).focus();
   $("#ce-save", sheet).addEventListener("click", () => {
-    const data = { id: k.id, name: $("#ce-name", sheet).value, company: $("#ce-company", sheet).value,
-      phone: $("#ce-phone", sheet).value, email: $("#ce-email", sheet).value, note: $("#ce-note", sheet).value };
-    if (!data.name.trim() && !data.phone.trim() && !data.email.trim()) return toast("Bitte Name oder Telefonnummer eintippen.");
-    if (data.phone.trim() && !normalizePhone(data.phone)) return toast("Telefonnummer prüfen – z. B. 0171 1234567 oder +49 …");
+    const val = (id) => $(id, sheet).value.trim();
+    const data = { id: k.id, name: val("#ce-name"), company: val("#ce-company"), phone: val("#ce-phone"), email: val("#ce-email"),
+      instagram: val("#ce-insta"), messenger: val("#ce-fb"), note: val("#ce-note") };
+    if (!data.name && !data.company && !data.phone && !data.email) return toast("Bitte Name oder Telefonnummer eintippen.");
+    if (data.phone && !normalizePhone(data.phone)) return toast("Bitte die Nummer mit Vorwahl eintippen, z. B. 0171 1234567 oder +49 …");
     const saved = upsertContact(data);
-    toast(isNew ? "✓ Kontakt gespeichert" : "✓ Änderungen gespeichert");
+    toast("Kontakt gespeichert");
+    if (thenChat && channelsFor(saved).length) return openContactChat(saved);
+    if (ui.chatID) { closeSheet(); return renderChat(); }
     render();
     contactSheet(saved);
   });
-  $("#ce-delete", sheet)?.addEventListener("click", () => { if (deleteContact(k)) { closeSheet(); render(); } });
+  $("#ce-import", sheet)?.addEventListener("click", importContacts);
+  $("#ce-delete", sheet)?.addEventListener("click", () => { if (deleteContact(k)) rerender(); });
 }
 
-// Chat partners that are not saved as contacts yet.
+// Chat partners from Telegram bot or Matrix that are not saved as contacts yet.
 function contactSuggestions() {
-  return state.conversations.filter((c) => !c.isArchived && !c.title.startsWith("!") && !/bot$/i.test(c.title)
+  return state.conversations.filter((c) => !isPhoneChat(c) && !c.isArchived && !c.title.startsWith("!") && !/bot$/i.test(c.title)
     && !state.contacts.some((k) => sameText(k.name, c.title))).slice(0, 5);
 }
 
@@ -1573,8 +1651,8 @@ function renderContacts() {
     <div class="header">
       <div class="header-row">
         <h1>Kontakte</h1>
-        <button class="icon-btn" id="btn-import" title="Vom iPhone importieren">📥</button>
-        <button class="icon-btn" id="btn-add-contact" title="Kontakt hinzufügen" style="font-size:26px">＋</button>
+        <button class="head-btn" id="btn-import">${icon("import")}<span>Import</span></button>
+        <button class="head-btn solid" id="btn-add-contact">${icon("plus")}<span>Neu</span></button>
       </div>
       <input class="search" id="c-search" type="search" placeholder="Name, Firma, Nummer suchen" value="${esc(ui.contactSearch || "")}">
     </div>
@@ -1583,41 +1661,38 @@ function renderContacts() {
   $("#btn-import").addEventListener("click", importContacts);
   $("#c-search").addEventListener("input", (e) => { ui.contactSearch = e.target.value; fill(); });
   $("#c-list").addEventListener("click", (e) => {
-    const quick = e.target.closest("[data-quick]");
-    const row = e.target.closest("[data-contact]");
     const sug = e.target.closest("[data-suggest]");
     if (sug) { const c = state.conversations.find((x) => convID(x) === sug.dataset.suggest); return contactEditor({ name: c?.title, note: c?.note }); }
     if (e.target.closest("#c-add-big")) return contactEditor();
     if (e.target.closest("#c-import-big")) return importContacts();
-    const k = state.contacts.find((x) => x.id === (quick || row)?.dataset[quick ? "quick" : "contact"]);
+    const quick = e.target.closest("[data-quick]");
+    const k = state.contacts.find((x) => x.id === (quick?.dataset.quick || e.target.closest("[data-contact]")?.dataset.contact));
     if (!k) return;
-    if (quick) { e.stopPropagation(); return phoneCall(k); }
-    contactSheet(k);
+    if (!quick) return contactSheet(k);
+    if (quick.dataset.do === "call") phoneCall(k); else openContactChat(k);
   });
   const fill = () => {
-    const q = (ui.contactSearch || "").trim().toLowerCase();
-    const qDigits = q.replace(/\D/g, "");
-    const list = state.contacts.filter((k) => !q || [k.name, k.company, k.email, k.note].some((v) => (v || "").toLowerCase().includes(q))
-      || (qDigits.length > 2 && (k.phone || "").replace(/\D/g, "").includes(qDigits.replace(/^0/, ""))));
+    const list = findContacts(ui.contactSearch);
     let letter = "";
     const rows = list.map((k) => {
       const l = (contactLabel(k)[0] || "#").toUpperCase();
       const head = l !== letter ? `<div class="letter">${esc((letter = l))}</div>` : "";
       return `${head}<div class="row" data-contact="${esc(k.id)}" role="button">
         ${contactAvatar(k)}
-        <div class="row-main"><div class="row-title">${esc(contactLabel(k))}</div>
-          <div class="row-preview">${esc([k.company, fmtPhone(k.phone)].filter(Boolean).join(" · ") || k.email || "")}</div></div>
-        ${k.phone ? `<button class="call-quick" data-quick="${esc(k.id)}" title="Anrufen">📞</button>` : ""}
+        <div class="row-main center"><div class="row-title">${esc(contactLabel(k))}</div>
+          <div class="row-preview one">${esc(contactDetail(k))}</div></div>
+        ${channelsFor(k).length ? `<button class="round" data-quick="${esc(k.id)}" data-do="chat" aria-label="Nachricht an ${esc(contactLabel(k))}">${icon("chat")}</button>` : ""}
+        ${k.phone ? `<button class="round" data-quick="${esc(k.id)}" data-do="call" aria-label="${esc(contactLabel(k))} anrufen">${icon("phone")}</button>` : ""}
       </div>`;
     }).join("");
-    const sugs = q ? [] : contactSuggestions();
-    $("#c-list").innerHTML = (state.contacts.length ? "" : `<div class="empty"><div class="big">👥</div><p>Noch keine Kontakte</p>
-        <button class="primary" id="c-add-big">＋ Kontakt hinzufügen</button>
-        <button class="sheet-btn center" id="c-import-big">📥 Vom iPhone importieren</button>
-        <p class="muted" style="font-size:13px">iPhone: App „Kontakte“ → Kontakt oder Liste → „Teilen“ → „In Dateien sichern“, dann hier 📥 tippen und die .vcf-Datei wählen.</p></div>`)
+    const sugs = ui.contactSearch ? [] : contactSuggestions();
+    $("#c-list").innerHTML = (state.contacts.length ? "" : `<div class="empty">${icon("users", "xl")}<h3>Noch keine Kontakte</h3>
+        <p>Legen Sie den ersten Kontakt an. Danach schreiben und telefonieren Sie mit einem Tipp.</p>
+        <button class="primary" id="c-add-big">Kontakt hinzufügen</button>
+        <button class="sheet-btn center" id="c-import-big">Vom iPhone importieren</button></div>`)
       + (state.contacts.length && !list.length ? `<div class="empty"><p>Keine Treffer</p></div>` : rows)
-      + (sugs.length ? `<div class="section-title" style="padding:18px 16px 4px">✨ Aus Ihren Chats speichern</div>${sugs.map((c) => `<div class="row" data-suggest="${esc(convID(c))}" role="button">${avatar(c.platform)}<div class="row-main"><div class="row-title">${esc(c.title)}</div><div class="row-preview">Als Kontakt speichern</div></div><span class="pill" style="align-self:center">＋</span></div>`).join("")}` : "")
-      + (state.contacts.length ? `<div class="footer" style="text-align:center">${state.contacts.length} Kontakte</div>` : "");
+      + (sugs.length ? `<div class="section-title">Aus Ihren Chats speichern</div>${sugs.map((c) => `<div class="row" data-suggest="${esc(convID(c))}" role="button">${avatar(c)}<div class="row-main center"><div class="row-title">${esc(c.title)}</div></div><span class="round">${icon("plus")}</span></div>`).join("")}` : "")
+      + (state.contacts.length ? `<div class="footer center">${state.contacts.length} ${state.contacts.length === 1 ? "Kontakt" : "Kontakte"}</div>` : "");
   };
   view.update = fill;
   fill();
@@ -1625,29 +1700,61 @@ function renderContacts() {
 
 function dialSheet() {
   const sheet = openSheet("Neuer Anruf", `
-    <input class="search dial" id="dial-num" type="tel" inputmode="tel" placeholder="Nummer oder Name">
-    <div id="dial-hits"></div>
-    <button class="primary" id="dial-call">📞 Anrufen</button>
-    <button class="sheet-btn center" id="dial-video">📹 Videoanruf mit Link</button>`);
+    <input class="search on-sheet dial" id="dial-num" type="tel" inputmode="tel" placeholder="Nummer eintippen" aria-label="Telefonnummer">
+    <button class="primary" id="dial-call">Anrufen</button>
+    <button class="sheet-btn center" id="dial-video">Videoanruf</button>
+    <div id="dial-hits"></div>`);
   const input = $("#dial-num", sheet);
-  input.focus();
   const hits = () => {
-    const q = input.value.trim().toLowerCase(), d = q.replace(/\D/g, "").replace(/^0/, "");
-    const found = q ? state.contacts.filter((k) => (k.name || "").toLowerCase().includes(q) || (d.length > 2 && (k.phone || "").replace(/\D/g, "").includes(d))).slice(0, 5) : [];
-    $("#dial-hits", sheet).innerHTML = found.map((k) => `<button class="sheet-btn" data-hit="${esc(k.id)}">${esc(contactLabel(k))} <span class="muted">${esc(fmtPhone(k.phone))}</span></button>`).join("");
+    const found = findContacts(input.value).filter((k) => k.phone).slice(0, 30);
+    $("#dial-hits", sheet).innerHTML = found.length ? `<div class="sheet-sec">Kontakte</div>` + found.map((k) => `<button class="pick-row" data-hit="${esc(k.id)}">${contactAvatar(k)}<span><b>${esc(contactLabel(k))}</b><small>${esc(contactDetail(k))}</small></span>${icon("phone")}</button>`).join("") : "";
   };
+  hits();
+  input.focus();
   input.addEventListener("input", hits);
+  const typed = () => {
+    const raw = input.value.trim(), phone = normalizePhone(raw);
+    return state.contacts.find((k) => phone && k.phone === phone) || (raw.replace(/\D/g, "") ? { name: "", phone: phone || raw } : null);
+  };
   sheet.addEventListener("click", (e) => {
     const hit = e.target.closest("[data-hit]");
-    if (hit) { closeSheet(); contactSheet(state.contacts.find((k) => k.id === hit.dataset.hit)); }
+    if (hit) return phoneCall(state.contacts.find((k) => k.id === hit.dataset.hit));
+    if (e.target.closest("#dial-call")) { const k = typed(); return k ? phoneCall(k) : toast("Bitte eine Nummer eintippen."); }
+    if (e.target.closest("#dial-video")) {
+      const k = typed();
+      if (!k || !normalizePhone(k.phone)) return toast("Bitte eine Nummer mit Vorwahl eintippen.");
+      callSheet({ k: k.id ? k : upsertContact(k) });
+    }
   });
-  const target = () => {
-    const v = input.value.trim();
-    const known = state.contacts.find((k) => sameText(k.name, v) || (normalizePhone(v) && k.phone === normalizePhone(v)));
-    return known || (normalizePhone(v) ? { name: "", phone: normalizePhone(v) } : null);
-  };
-  $("#dial-call", sheet).addEventListener("click", () => { const k = target(); if (!k) return toast("Bitte eine Nummer eintippen"); phoneCall(k); });
-  $("#dial-video", sheet).addEventListener("click", () => { const k = target(); if (!k) return toast("Bitte eine Nummer eintippen"); closeSheet(); internetCall(k, false); });
+}
+
+// Everything that can be done with one entry of the call list.
+function callEntrySheet(x) {
+  const k = state.contacts.find((y) => y.id === x.contactID) || (x.number && state.contacts.find((y) => y.phone === x.number));
+  const c = state.conversations.find((y) => convID(y) === x.conversationID);
+  openSheet(x.name || fmtPhone(x.number) || "Anruf", `
+    <p class="muted">${esc(CALL_KINDS[x.kind]?.[1] || "Telefon")} · ${esc(new Date(x.at).toLocaleString("de-DE", { dateStyle: "medium", timeStyle: "short" }))}</p>
+    <div class="group">
+      <button class="btn-row line" data-x="again">${icon("phone")}<span>Erneut anrufen</span></button>
+      ${k || c ? `<button class="btn-row line" data-x="note">${icon("note")}<span>Gesprächsnotiz schreiben</span></button>` : ""}
+      ${k ? `<button class="btn-row line" data-x="contact">${icon("users")}<span>Kontakt anzeigen</span></button>`
+        : x.number ? `<button class="btn-row line" data-x="save">${icon("userplus")}<span>Als Kontakt speichern</span></button>` : ""}
+      <button class="btn-row line danger" data-x="del">${icon("trash")}<span>Aus der Liste löschen</span></button>
+    </div>`, (e) => {
+    const act = e.target.closest("[data-x]")?.dataset.x;
+    if (act === "again") redial(x);
+    if (act === "note") afterCall(c || ensureContactChat(k));
+    if (act === "contact") contactSheet(k);
+    if (act === "save") contactEditor({ phone: x.number });
+    if (act === "del") { state.calls = state.calls.filter((y) => y.id !== x.id); store.set("calls", state.calls); closeSheet(); view.update(); }
+  });
+}
+
+function redial(x) {
+  const k = state.contacts.find((y) => y.id === x.contactID);
+  const c = state.conversations.find((y) => convID(y) === x.conversationID);
+  if (x.kind !== "phone" && (k || c)) return callSheet({ k, c, audioOnly: x.kind === "audio" });
+  phoneCall(k?.phone ? k : { name: x.name, phone: x.number });
 }
 
 function renderCalls() {
@@ -1655,46 +1762,41 @@ function renderCalls() {
     <div class="header">
       <div class="header-row">
         <h1>Anrufe</h1>
-        <button class="icon-btn" id="btn-clear-calls" title="Liste leeren">🗑</button>
-        <button class="icon-btn" id="btn-dial" title="Neuer Anruf" style="font-size:26px">＋</button>
+        <button class="head-btn" id="btn-clear-calls">${icon("trash")}<span>Leeren</span></button>
+        <button class="head-btn solid" id="btn-dial">${icon("plus")}<span>Anruf</span></button>
       </div>
     </div>
     <div class="scroll" id="call-list"></div>`;
   $("#btn-dial").addEventListener("click", dialSheet);
   $("#btn-clear-calls").addEventListener("click", () => {
-    if (!state.calls.length || !confirm("Anrufliste leeren?")) return;
+    if (!confirm("Anrufliste leeren?")) return;
     state.calls = []; store.set("calls", state.calls); fill();
   });
   $("#call-list").addEventListener("click", (e) => {
     if (e.target.closest("#call-new")) return dialSheet();
-    const del = e.target.closest("[data-del-call]");
-    if (del) { e.stopPropagation(); state.calls = state.calls.filter((x) => x.id !== del.dataset.delCall); store.set("calls", state.calls); return fill(); }
-    const qa = e.target.closest("[data-fav]");
-    if (qa) { const k = state.contacts.find((x) => x.id === qa.dataset.fav); return k && phoneCall(k); }
-    const row = e.target.closest("[data-call-id]");
-    if (!row) return;
-    const x = state.calls.find((y) => y.id === row.dataset.callId);
-    const k = state.contacts.find((y) => y.id === x?.contactID) || (x?.number ? { name: x.name, phone: x.number } : null);
-    const c = state.conversations.find((y) => convID(y) === x?.conversationID);
-    if (x?.kind === "phone" && k) return phoneCall(k);
-    if (c) return startCall(c, { audioOnly: x.kind === "audio" });
-    if (k) return k.id ? contactSheet(k) : phoneCall(k);
+    const fav = e.target.closest("[data-fav]");
+    if (fav) { const k = state.contacts.find((x) => x.id === fav.dataset.fav); return k && phoneCall(k); }
+    const x = state.calls.find((y) => y.id === e.target.closest("[data-call-id]")?.dataset.callId);
+    if (!x) return;
+    if (e.target.closest("[data-redial]")) redial(x); else callEntrySheet(x);
   });
   const fill = () => {
-    const favs = state.contacts.filter((k) => k.phone).map((k) => [k, state.calls.filter((x) => x.contactID === k.id).length])
-      .filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k]) => k);
+    $("#btn-clear-calls").hidden = !state.calls.length;
+    const count = (k) => state.calls.filter((x) => x.contactID === k.id).length;
+    const favs = state.contacts.filter((k) => k.phone && count(k)).sort((a, b) => count(b) - count(a)).slice(0, 8);
     $("#call-list").innerHTML =
-      (favs.length ? `<div class="section-title" style="padding:12px 16px 4px">Häufig</div><div class="favs">${favs.map((k) => `<button class="fav" data-fav="${esc(k.id)}">${contactAvatar(k)}<span>${esc((k.name || k.phone).split(" ").slice(-1)[0])}</span></button>`).join("")}</div>` : "")
-      + (state.calls.length ? `<div class="section-title" style="padding:12px 16px 4px">Verlauf</div>` + state.calls.map((x) => {
-        const [icon, label] = CALL_KINDS[x.kind] || CALL_KINDS.phone;
+      (favs.length > 1 ? `<div class="section-title">Häufig</div><div class="favs">${favs.map((k) => `<button class="fav" data-fav="${esc(k.id)}">${contactAvatar(k)}<span>${esc(contactLabel(k))}</span></button>`).join("")}</div>` : "")
+      + (state.calls.length ? state.calls.map((x) => {
+        const [name, label] = CALL_KINDS[x.kind] || CALL_KINDS.phone;
+        const title = x.name || fmtPhone(x.number) || "Unbekannt";
         return `<div class="row" data-call-id="${esc(x.id)}" role="button">
-          <div class="avatar" style="background:var(--card2);font-size:22px">${icon}</div>
-          <div class="row-main"><div class="row-top"><span class="row-title">${esc(x.name || x.number || "Unbekannt")}</span><span class="row-time">${esc(timeLabel(x.at))}</span></div>
-            <div class="row-preview">${esc(label)}${x.minutes ? ` · ${x.minutes} Min.` : ""}${x.number && x.name ? ` · ${esc(fmtPhone(x.number))}` : ""}</div></div>
-          <button class="call-quick" data-del-call="${esc(x.id)}" title="Aus Liste löschen" style="color:var(--muted)">✕</button>
+          <div class="avatar" style="background:${avatarColor(title)}">${esc(initials(x.name || "#"))}</div>
+          <div class="row-main center"><div class="row-top"><span class="row-title">${esc(title)}</span><span class="row-time">${esc(timeLabel(x.at))}</span></div>
+            <div class="row-preview one">${esc(label)}${x.number && x.name ? ` · ${esc(fmtPhone(x.number))}` : ""}</div></div>
+          <button class="round" data-redial aria-label="${esc(title)} erneut anrufen">${icon(name)}</button>
         </div>`;
-      }).join("") : `<div class="empty"><div class="big">📞</div><p>Noch keine Anrufe</p><button class="primary" id="call-new">＋ Neuer Anruf</button>
-        <p class="muted" style="font-size:13px">Telefonate laufen über das iPhone, Video- und Internetanrufe direkt in OS. Ein Tipp auf einen Eintrag ruft zurück.</p></div>`);
+      }).join("") : `<div class="empty">${icon("phone", "xl")}<h3>Noch keine Anrufe</h3><p>Telefonate laufen über die Telefon-App des iPhones, Videoanrufe über einen Link ohne App für den Kunden.</p>
+        <button class="primary" id="call-new">Neuer Anruf</button></div>`);
   };
   view.update = fill;
   fill();
@@ -1703,32 +1805,35 @@ function renderCalls() {
 function chatMenu() {
   const c = currentChat();
   if (!c) return;
+  const known = contactOf(c) || state.contacts.find((k) => sameText(k.name, c.title));
+  const row = (act, name, label, cls = "") => `<button class="btn-row line ${cls}" data-act="${act}">${icon(name)}<span>${label}</span></button>`;
   openSheet(c.title, `
-    <button class="sheet-btn" data-act="analyze">🔍 Zusammenfassen, Aufgaben & Termine erkennen</button>
-    <button class="sheet-btn" data-act="note">📝 ${c.note ? "Notiz bearbeiten" : "Notiz zum Kontakt hinzufügen"}</button>
-    <button class="sheet-btn" data-act="pin">📌 ${c.isPinned ? "Nicht mehr anheften" : "Oben anheften"}</button>
-    <button class="sheet-btn" data-act="subscription">✨ KI über Claude-Abo (Chat kopieren &amp; öffnen)</button>
-    <button class="sheet-btn" data-act="call">📹 Video- oder Sprachanruf</button>
-    <button class="sheet-btn" data-act="contact">👤 ${state.contacts.some((k) => sameText(k.name, c.title)) ? "Kontakt anzeigen" : "Als Kontakt speichern"}</button>
-    <button class="sheet-btn" data-act="read">🔊 Offene Nachrichten vorlesen</button>
-    <button class="sheet-btn" data-act="archive">🗄 ${c.isArchived ? "Aus dem Archiv holen" : "Archivieren"}</button>
-    <button class="sheet-btn danger" data-act="delete">🗑 Chat löschen</button>`,
+    <div class="group">
+      ${row("reply", "sparkles", "Antwort mit KI schreiben")}
+      ${row("analyze", "check", "Aufgaben und Termine erkennen")}
+      ${row("protocol", "note", "Gesprächsnotiz schreiben")}
+      ${row("read", "speaker", "Nachrichten vorlesen")}
+    </div>
+    <div class="group gap">
+      ${row("contact", "users", known ? "Kontakt anzeigen" : "Als Kontakt speichern")}
+      ${row("note", "edit", c.note ? "Notiz bearbeiten" : "Notiz hinzufügen")}
+      ${row("pin", "pin", c.isPinned ? "Nicht mehr anheften" : "Oben anheften")}
+      ${row("archive", "archive", c.isArchived ? "Aus dem Archiv holen" : "Archivieren")}
+      ${row("delete", "trash", "Chat löschen", "danger")}
+    </div>`,
   (e) => {
     const act = e.target.closest("[data-act]")?.dataset.act;
     if (!act) return;
     closeSheet();
+    if (act === "reply") { if (hasKey()) generate(); else replyWithKI(c); }
     if (act === "analyze") analyzeChat();
+    if (act === "protocol") afterCall(c);
     if (act === "note") editNote();
     if (act === "pin") { c.isPinned = !c.isPinned; sortConversations(); save(); toast(c.isPinned ? "Angeheftet" : "Gelöst"); }
     if (act === "archive") { c.isArchived = !c.isArchived; save(); history.back(); }
     if (act === "delete" && deleteChat(convID(c))) history.back();
     if (act === "read") readChat(c);
-    if (act === "call") callMenu(c);
-    if (act === "contact") {
-      const k = state.contacts.find((x) => sameText(x.name, c.title));
-      k ? contactSheet(k) : contactEditor({ name: c.title, note: c.note });
-    }
-    if (act === "subscription") openSubscriptionAssistant(c);
+    if (act === "contact") { if (known) contactSheet(known); else contactEditor({ name: c.title, note: c.note }); }
   });
 }
 
@@ -1775,6 +1880,7 @@ function readBriefing() {
   const b = state.briefing;
   if (!b) return toast("Noch kein Briefing vorhanden.");
   const title = (id) => state.conversations.find((c) => convID(c) === id)?.title || "Chat";
+  if (b.text) return reader.speak([{ text: b.text, lang: "de-DE" }]);
   const parts = [{ text: b.summary, lang: "de-DE" }];
   if (b.urgent.length) parts.push({ text: "Heute reagieren: " + b.urgent.map((u) => `${title(u.conversation_id)}, ${u.reason}`).join(". ") + ".", lang: "de-DE" });
   if (b.todos.length) parts.push({ text: "Aufgaben: " + b.todos.map((t) => t.text).join(". ") + ".", lang: "de-DE" });
@@ -1811,7 +1917,7 @@ async function recordVoice() {
   if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) return toast("Sprachaufnahme wird hier nicht unterstützt.");
   let stream;
   try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-  catch { return toast("Kein Mikrofonzugriff – in den iPhone-Einstellungen für Safari erlauben."); }
+  catch { return toast("Kein Zugriff auf das Mikrofon. Bitte in den iPhone-Einstellungen unter Apps, Safari, Mikrofon erlauben."); }
   reader.stop();
   const mime = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm"].find((t) => MediaRecorder.isTypeSupported(t)) || "";
   const recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
@@ -1822,7 +1928,7 @@ async function recordVoice() {
   const sheet = openSheet("Sprachnachricht", `<div class="rec-view">
       <div class="rec-dot"></div><div class="rec-time" id="rec-time">0:00</div>
       <p class="muted">Aufnahme läuft – sprechen Sie jetzt.</p>
-      <button class="primary" id="rec-stop">■ Stopp &amp; anhängen</button>
+      <button class="primary" id="rec-stop">Stopp und anhängen</button>
       <button class="sheet-btn center" id="rec-cancel">Verwerfen</button>
     </div>`);
   const timer = setInterval(() => {
@@ -1847,234 +1953,175 @@ async function recordVoice() {
 }
 
 // ---------------------------------------------------------------------------
-// Video calls (Jitsi Meet over WebRTC; 1:1 calls run peer-to-peer)
+// Video calls (Jitsi Meet). The room opens as its own page: public servers forbid
+// being embedded in other sites, and Safari only then grants camera and microphone.
 // ---------------------------------------------------------------------------
 
-const CALL_SERVERS = { "meet.ffmuc.net": "meet.ffmuc.net – Deutschland, ohne Login", "meet.jit.si": "meet.jit.si – Gastgeber-Login nötig", custom: "Eigener Server …" };
-const CALL_QUALITY = { "1080": "Full HD 1080p", "720": "HD 720p (empfohlen)", "360": "Datensparen 360p" };
+const CALL_SERVERS = { "meet.ffmuc.net": "meet.ffmuc.net (Deutschland)", "meet.jit.si": "meet.jit.si (Login nötig)", custom: "Eigener Server …" };
 const callSettings = () => {
   const choice = store.get("callServer", "meet.ffmuc.net");
   const server = choice === "custom" ? (store.get("callServerCustom", "") || "meet.ffmuc.net") : choice;
-  return { choice, server: server.replace(/^https?:\/\//, "").replace(/\/.*$/, ""), quality: Number(store.get("callQuality", "720")) };
+  return { choice, server: server.replace(/^https?:\/\//, "").replace(/\/.*$/, "") };
 };
-const JITSI_HOSTS = /(^|\.)(jit\.si|ffmuc\.net|8x8\.vc)$/i;
-const MEETING_HOSTS = /(^|\.)(zoom\.us|teams\.microsoft\.com|teams\.live\.com|meet\.google\.com|whereby\.com|webex\.com)$/i;
+const MEETING_HOSTS = /(^|\.)(jit\.si|ffmuc\.net|8x8\.vc|zoom\.us|teams\.microsoft\.com|teams\.live\.com|meet\.google\.com|whereby\.com|webex\.com)$/i;
 
 function newRoomURL() {
   const alphabet = "abcdefghjkmnpqrstuvwxyz23456789";
-  const id = [...crypto.getRandomValues(new Uint8Array(10))].map((b) => alphabet[b % alphabet.length]).join("");
-  return `https://${callSettings().server}/OS-HSD-${id}`;
+  const id = [...crypto.getRandomValues(new Uint8Array(12))].map((b) => alphabet[b % alphabet.length]).join("");
+  return `https://${callSettings().server}/OS-HSD-${id}?lang=de`;
 }
 
-// A call link in a message: Jitsi rooms open inside OS, other services in the browser.
+// The own entrance: name filled in, camera only for video calls. The waiting page stays on purpose:
+// skipping it joins without camera and microphone, because Jitsi asks for them on that page.
+function joinURL(url, audioOnly) {
+  const name = encodeURIComponent(JSON.stringify(`${state.profile.ownerName} (${state.profile.company})`));
+  return `${url.split("#")[0]}#config.startWithAudioMuted=false&config.startWithVideoMuted=${!!audioOnly}&userInfo.displayName=${name}`;
+}
+// Links to the own server open with the own name, all others unchanged.
+const entrance = (link) => (new URL(link).host === callSettings().server ? joinURL(link) : link);
+
+// First call link in a message, or null.
 function meetingLink(text) {
   for (const raw of String(text || "").match(/https:\/\/[^\s<>"]+/g) || []) {
     try {
       const url = new URL(raw.replace(/[).,;!?]+$/, ""));
-      // In-app joins load the host's external_api.js into this origin, so only trusted Jitsi hosts qualify.
-      if (url.host === callSettings().server || JITSI_HOSTS.test(url.hostname)) return { url: url.href, inApp: url.pathname.length > 1 };
-      if (/^\/OS-HSD-/.test(url.pathname) || MEETING_HOSTS.test(url.hostname)) return { url: url.href, inApp: false };
+      if (url.pathname.length > 1 && (url.host === callSettings().server || MEETING_HOSTS.test(url.hostname))) return url.href;
     } catch { /* not a URL */ }
   }
   return null;
 }
 
-const jitsiLoaders = {};
-function loadJitsi(host) {
-  jitsiLoaders[host] ??= new Promise((resolve, reject) => {
-    const script = document.createElement("script");
-    script.src = `https://${host}/external_api.js`;
-    script.onload = () => (window.JitsiMeetExternalAPI ? resolve(window.JitsiMeetExternalAPI) : reject(new Error("Videoserver antwortet nicht")));
-    script.onerror = () => { delete jitsiLoaders[host]; reject(new Error("Videoserver nicht erreichbar")); };
-    document.head.appendChild(script);
+// Two clear steps, because iOS opens only one other app per tap: send the link, then enter the room.
+function callSheet({ k = null, c = null, audioOnly = false }) {
+  const contact = k || contactOf(c);
+  const title = contact ? contactLabel(contact) : c.title;
+  const url = newRoomURL();
+  const own = state.profile;
+  let when = "";
+  const text = () => (when
+    ? `Einladung zum ${audioOnly ? "Telefongespräch" : "Videogespräch"} mit ${own.ownerName} (${own.company}) am ${formatStart(when)}:\n${url}\nZum Termin den Link antippen, Namen eintippen und beitreten. Eine App ist nicht nötig.`
+    : `${audioOnly ? "Anruf" : "Videoanruf"} von ${own.ownerName} (${own.company}) – bitte jetzt beitreten:\n${url}\nLink antippen, Namen eintippen und beitreten. Eine App ist nicht nötig.`);
+  const ways = contact ? channelsFor(contact).map((id) => `<button class="btn-row line" data-send="${id}">${channelDot(id)}<span>Per ${CHANNELS[id].name}</span></button>`)
+    : [`<button class="btn-row line" data-send="chat">${icon("chat")}<span>In diesen Chat</span></button>`];
+  const sheet = openSheet(title, `
+    <div class="seg" role="group" aria-label="Art des Anrufs"><button data-kind="video" class="${audioOnly ? "" : "on"}">Video</button><button data-kind="audio" class="${audioOnly ? "on" : ""}">Nur Ton</button></div>
+    <div class="step"><i>1</i><b>Link senden</b></div>
+    <div class="group">${ways.join("")}<button class="btn-row line" data-send="share">${icon("share")}<span>Anders teilen oder kopieren</span></button></div>
+    <details class="more-fields"><summary>Für später planen</summary>
+      <div class="group"><div class="field"><label for="plan-when">Termin</label><input type="datetime-local" id="plan-when"></div>
+      <button class="btn-row line" id="plan-cal">${icon("calendar")}<span>In meinen Kalender eintragen</span></button></div>
+      <p class="muted">Erst den Termin wählen, dann oben den Link senden.</p></details>
+    <div class="step"><i>2</i><b>Anruf starten</b></div>
+    <a class="primary" id="call-go" target="_blank" rel="noopener" href="${esc(joinURL(url, audioOnly))}">${audioOnly ? "Anruf starten" : "Videoanruf starten"}</a>
+    <p class="muted">Kamera und Mikrofon erlauben, dann „Konferenz beitreten“ tippen.</p>
+    <button class="sheet-btn center" id="call-note" hidden>Gesprächsnotiz schreiben</button>`,
+  (e) => {
+    const kind = e.target.closest("[data-kind]")?.dataset.kind;
+    if (kind) {
+      audioOnly = kind === "audio";
+      sheet.querySelectorAll("[data-kind]").forEach((b) => b.classList.toggle("on", b.dataset.kind === kind));
+      Object.assign($("#call-go", sheet), { href: joinURL(url, audioOnly), textContent: audioOnly ? "Anruf starten" : "Videoanruf starten" });
+      return;
+    }
+    const way = e.target.closest("[data-send]");
+    if (way) return sendLink(way);
+    if (e.target.closest("#call-go")) {
+      logCall({ kind: audioOnly ? "audio" : "video", name: title, contactID: contact?.id || null, conversationID: c ? convID(c) : null });
+      $("#call-note", sheet).hidden = false;
+    }
+    if (e.target.closest("#call-note")) afterCall(c || ensureContactChat(contact));
+    if (e.target.closest("#plan-cal")) {
+      if (!when) return toast("Bitte zuerst den Termin wählen.");
+      addToCalendar({ title: `${audioOnly ? "Telefongespräch" : "Videogespräch"} ${title}`, start: when, duration_minutes: 30, location: url, conversation_id: c ? convID(c) : "" });
+    }
   });
-  return jitsiLoaders[host];
-}
-
-async function joinCall(link, { audioOnly = false, conversationID = null, contact = null } = {}) {
-  const url = new URL(link);
-  const c = state.conversations.find((x) => convID(x) === conversationID);
-  const who = c?.title || (contact && contactLabel(contact)) || "";
-  reader.stop();
-  dictation.stop();
-  $("#call")?.remove();
-  const overlay = document.createElement("div");
-  overlay.id = "call";
-  overlay.innerHTML = `<div class="call-bar">
-      <div class="call-info"><b>${esc(who || "Videoanruf")}</b><span id="call-status">Verbinde …</span></div>
-      <button class="call-btn" id="call-share" title="Link teilen">🔗</button>
-      <button class="call-btn end" id="call-end" title="Auflegen">✕</button>
-    </div>
-    <div id="call-frame"><div class="call-wait">📹<br>Kamera &amp; Mikrofon werden gestartet …</div></div>`;
-  document.body.appendChild(overlay);
-  let api = null, joinedAt = null, ended = false, others = 0;
-  const status = (text) => { const el = $("#call-status", overlay); if (el) el.textContent = text; };
-  const timer = setInterval(() => {
-    if (!joinedAt) return;
-    const sec = Math.floor((Date.now() - joinedAt) / 1000);
-    status(`${others ? "🟢 " : "⏳ Warte auf Teilnehmer · "}${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`);
-  }, 1000);
-  const finish = () => {
-    if (ended) return;
-    ended = true;
-    clearInterval(timer);
-    try { api?.dispose(); } catch { /* already gone */ }
-    overlay.remove();
-    const minutes = joinedAt ? Math.max(1, Math.round((Date.now() - joinedAt) / 60000)) : 0;
-    logCall({ kind: audioOnly ? "audio" : "video", name: who || "Videoanruf", conversationID, contactID: contact?.id || null, minutes });
-    if (c && joinedAt) afterCall(c, minutes);
-  };
-  $("#call-end", overlay).addEventListener("click", () => { try { api?.executeCommand("hangup"); } catch { /* ignore */ } finish(); });
-  $("#call-share", overlay).addEventListener("click", async () => {
-    if (navigator.share) { try { await navigator.share({ title: "Videoanruf", url: url.href }); } catch { /* cancelled */ } }
-    else { try { await navigator.clipboard.writeText(url.href); toast("Link kopiert"); } catch { toast(url.href); } }
-  });
-  try {
-    const JitsiAPI = await loadJitsi(url.host);
-    if (ended) return;
-    const { quality } = callSettings();
-    $("#call-frame", overlay).innerHTML = "";
-    api = new JitsiAPI(url.host, {
-      roomName: decodeURIComponent(url.pathname.slice(1)),
-      parentNode: $("#call-frame", overlay),
-      width: "100%",
-      height: "100%",
-      lang: "de",
-      userInfo: { displayName: `${state.profile.ownerName} (${state.profile.company})` },
-      configOverwrite: {
-        // Straight into the call: no pre-join page, no app download prompt.
-        prejoinConfig: { enabled: false },
-        prejoinPageEnabled: false,
-        disableDeepLinking: true,
-        startWithAudioMuted: false,
-        startWithVideoMuted: audioOnly,
-        startAudioOnly: audioOnly,
-        subject: who ? `${state.profile.company} · ${who}` : state.profile.company,
-        // Quality: target resolution, direct peer-to-peer for 1:1, simulcast and
-        // layer suspension so weak connections degrade gracefully instead of freezing.
-        resolution: quality,
-        constraints: { video: { height: { ideal: quality, max: quality, min: 180 } } },
-        p2p: { enabled: true },
-        disableSimulcast: false,
-        enableLayerSuspension: true,
-        enableNoisyMicDetection: true,
-        disableThirdPartyRequests: true,
-      },
-      interfaceConfigOverwrite: { MOBILE_APP_PROMO: false, SHOW_JITSI_WATERMARK: false, SHOW_BRAND_WATERMARK: false },
-    });
-    api.addListener("videoConferenceJoined", () => { joinedAt = Date.now(); status("⏳ Warte auf Teilnehmer …"); });
-    api.addListener("participantJoined", (p) => { others += 1; toast(`🟢 ${p?.displayName || "Teilnehmer"} ist im Anruf`); });
-    api.addListener("participantLeft", () => { others = Math.max(0, others - 1); });
-    api.addListener("videoConferenceLeft", finish);
-    api.addListener("readyToClose", finish);
-  } catch (error) {
-    finish();
-    toast(`${error.message} – Anruf wird im Browser geöffnet.`);
-    window.open(url.href, "_blank", "noopener");
+  $("#plan-when", sheet).addEventListener("change", (e) => { when = e.target.value; });
+  async function sendLink(way) {
+    const id = way.dataset.send;
+    try {
+      if (id === "share") {
+        if (navigator.share) await navigator.share({ text: text() });
+        else { copyText(text()); toast("Einladung kopiert"); }
+      } else if (id === "chat") await sendMessage(convID(c), text());
+      else handOver(ensureContactChat(contact, id), text());
+      way.dataset.done = id === "chat" ? "Gesendet" : id === "share" ? "Geteilt" : "Übergeben";
+      if (id === "chat") toast("Link gesendet");
+      if (ui.chatID) fillMessages(true);
+    } catch (error) { if (error.name !== "AbortError") toast(error.message); }
   }
 }
 
-// Starts the call immediately and sends the invitation link into the chat in parallel.
-async function startCall(c, { audioOnly = false } = {}) {
-  const url = newRoomURL();
-  joinCall(url, { audioOnly, conversationID: convID(c) });
-  const text = `${audioOnly ? "📞 Anruf" : "📹 Videoanruf"} von ${state.profile.ownerName} (${state.profile.company}) – jetzt beitreten:\n${url}\nEinfach antippen, keine App und kein Konto nötig.`;
-  try {
-    await sendMessage(convID(c), text);
-    if (ui.chatID === convID(c)) fillMessages(true);
-  } catch (error) { toast("Einladung nicht gesendet: " + error.message); }
-}
-
-function callMenu(c) {
-  const context = c.aiSummary || c.note;
-  const sheet = openSheet(audioLabel(c), `
-    ${context ? `<div class="card" style="margin:0 0 12px"><div class="card-title">✨ Worum es geht</div><p>${esc(c.aiSummary || "")}${c.aiSummary && c.note ? "<br>" : ""}${c.note ? "📝 " + esc(c.note) : ""}</p></div>` : ""}
-    <button class="sheet-btn" data-call="video">📹 Videoanruf jetzt starten</button>
-    <button class="sheet-btn" data-call="audio">📞 Sprachanruf jetzt starten</button>
-    <button class="sheet-btn" data-call="plan">🗓 Videotermin planen</button>
-    <div id="plan-box" hidden>
-      <input type="datetime-local" id="plan-when" class="search" style="margin:4px 0 8px">
-      <button class="primary" id="plan-send">Einladung senden &amp; in Kalender</button>
+// Notes on a conversation: dictated or typed, turned into a protocol by the AI, sent to the contact.
+function afterCall(c) {
+  const sheet = openSheet("Gesprächsnotiz", `
+    <p class="muted">Stichworte zum Gespräch mit ${esc(c.title)}. Die KI macht daraus ein Protokoll mit Vereinbarungen und Terminen.</p>
+    <textarea class="note-input tall" id="call-notes" placeholder="z. B. Estrich kommt Dienstag 7 Uhr, Pumpe bestellt, Bauherr schickt Fotos vom Keller">${esc(c.callNotes || "")}</textarea>
+    <button class="sheet-btn center" id="call-mic">Diktieren</button>
+    ${hasKey() ? `<button class="primary" id="call-protocol">Protokoll erstellen</button>` : kiButtons("protocol", "Protokoll mit KI erstellen", "Fertiges Protokoll einsetzen")}
+    <div class="sheet-sec">Fertigen Text verwenden</div>
+    <div class="group">
+      <button class="btn-row line" id="call-send">${icon("send")}<span>An ${esc(c.title)} senden</span></button>
+      <button class="btn-row line" id="call-share-text">${icon("share")}<span>Teilen oder kopieren</span></button>
     </div>
-    <p class="muted">${esc(c.title)} erhält einen Link im Chat – ein Tipp genügt, im Browser, ohne App. Bei zwei Personen läuft das Gespräch direkt von Gerät zu Gerät.</p>`,
-  (e) => {
-    const kind = e.target.closest("[data-call]")?.dataset.call;
-    if (kind === "video" || kind === "audio") { closeSheet(); startCall(c, { audioOnly: kind === "audio" }); }
-    if (kind === "plan") {
-      $("#plan-box", sheet).hidden = false;
-      const next = new Date(Date.now() + 3600e3); next.setMinutes(0, 0, 0);
-      const pad = (n) => String(n).padStart(2, "0");
-      $("#plan-when", sheet).value = `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}T${pad(next.getHours())}:00`;
-    }
-  });
-  $("#plan-send", sheet).addEventListener("click", async () => {
-    const when = $("#plan-when", sheet).value;
-    if (!when) return toast("Bitte Datum und Uhrzeit wählen");
-    const url = newRoomURL();
-    closeSheet();
-    const text = `🗓 Einladung zum Videogespräch mit ${state.profile.ownerName} (${state.profile.company}) am ${formatStart(when)}:\n${url}\nZum Termin einfach den Link antippen – keine App nötig.`;
-    try {
-      await sendMessage(convID(c), text);
-      fillMessages(true);
-      addToCalendar({ title: `Videogespräch ${c.title}`, start: when, duration_minutes: 30, location: url, conversation_id: convID(c) });
-    } catch (error) { toast(error.message); }
-  });
-}
-const audioLabel = (c) => `Anruf · ${c.title}`;
-
-// After the call: dictate key points, the AI writes the protocol.
-function afterCall(c, minutes) {
-  const sheet = openSheet(`Anruf beendet · ${minutes} Min.`, `
-    <p class="muted">Stichworte zum Gespräch tippen oder 🎤 diktieren – die KI erstellt daraus ein Gesprächsprotokoll mit Vereinbarungen, Aufgaben und Terminen.</p>
-    <div class="instr-row"><textarea class="note-input" id="call-notes" placeholder="z. B. Estrich kommt Dienstag 7 Uhr, Pumpe bestellt, Bauherr schickt Fotos vom Keller, Nachtrag für Abdichtung prüfen"></textarea></div>
-    <button class="sheet-btn center" id="call-mic">🎤 Diktieren</button>
-    <button class="primary" id="call-protocol">✨ Protokoll erstellen</button>
     <div id="call-result"></div>`);
   const notes = $("#call-notes", sheet);
-  const mic = $("#call-mic", sheet);
-  mic.addEventListener("click", () => {
-    if (dictation.active) return dictation.stop();
-    const base = notes.value.trim();
-    mic.textContent = "■ Diktat beenden";
-    mic.classList.add("rec");
-    dictation.start({
-      onText: (t) => { notes.value = base ? base + " " + t : t; },
-      onEnd: () => { mic.textContent = "🎤 Diktieren"; mic.classList.remove("rec"); },
-    });
-  });
+  const keep = () => { c.callNotes = notes.value; save(); };
+  notes.addEventListener("input", keep);
+  bindMic($("#call-mic", sheet), notes, keep);
   sheetCleanup = () => dictation.stop();
-  $("#call-protocol", sheet).addEventListener("click", async (e) => {
-    if (!notes.value.trim()) return toast("Bitte kurz Stichworte eingeben oder diktieren.");
-    if (!hasKey()) return handOff(`${chatAsText(c)}\n\nStichworte zum Gespräch (${minutes} Min.): ${notes.value.trim()}`, "protocol", "Chat mit Stichworten");
+  bindKI(sheet, {
+    text: () => (notes.value.trim() ? `${chatAsText(c)}\n\nStichworte zum Gespräch: ${notes.value.trim()}` : ""),
+    empty: "Bitte zuerst Stichworte eintippen oder diktieren.",
+    onResult: (t) => { notes.value = t; keep(); toast("Protokoll eingesetzt"); },
+  });
+  $("#call-protocol", sheet)?.addEventListener("click", async (e) => {
+    if (!notes.value.trim()) return toast("Bitte zuerst Stichworte eintippen oder diktieren.");
     dictation.stop();
     e.target.disabled = true;
-    $("#call-result", sheet).innerHTML = `<div class="thinking">⏳ Die KI schreibt das Protokoll …</div>`;
+    $("#call-result", sheet).innerHTML = `<div class="thinking">Die KI schreibt das Protokoll …</div>`;
     try {
-      const out = await assistant.callProtocol(c, notes.value.trim(), minutes);
-      $("#call-result", sheet).innerHTML = `
-        <div class="sheet-sec">Gesprächsnotiz</div>
-        <textarea class="note-input protocol" id="call-text">${esc(out.protocol)}</textarea>
-        <button class="primary" id="call-send">An ${esc(c.title)} senden</button>
-        <button class="sheet-btn center" id="call-share-text">Teilen / Kopieren</button>
-        ${actionListHTML(out)}`;
-      sheet.addEventListener("click", (ev) => handleActionClick(ev, out));
-      $("#call-send", sheet).addEventListener("click", async () => {
-        try {
-          await sendMessage(convID(c), $("#call-text", sheet).value.trim());
-          closeSheet();
-          if (ui.chatID === convID(c)) fillMessages(true);
-          toast("✅ Protokoll gesendet");
-        } catch (error) { toast(error.message); }
-      });
-      $("#call-share-text", sheet).addEventListener("click", async () => {
-        const text = $("#call-text", sheet).value;
-        if (navigator.share) { try { await navigator.share({ title: "Gesprächsnotiz", text }); return; } catch { return; } }
-        try { await navigator.clipboard.writeText(text); toast("Kopiert"); } catch { /* ignore */ }
-      });
-    } catch (error) {
-      e.target.disabled = false;
-      $("#call-result", sheet).innerHTML = `<p class="err">${esc(error.message)}</p>`;
-    }
+      const out = await assistant.callProtocol(c, notes.value.trim());
+      notes.value = out.protocol; keep();
+      $("#call-result", sheet).innerHTML = actionListHTML(out);
+      $("#call-result", sheet).addEventListener("click", (ev) => handleActionClick(ev, out));
+    } catch (error) { $("#call-result", sheet).innerHTML = `<p class="err">${esc(error.message)}</p>`; }
+    e.target.disabled = false;
+  });
+  $("#call-send", sheet).addEventListener("click", async () => {
+    const text = notes.value.trim();
+    if (!text) return toast("Es gibt noch keinen Text.");
+    try {
+      await sendMessage(convID(c), text);
+      c.callNotes = ""; save();
+      closeSheet();
+      if (ui.chatID === convID(c)) fillMessages(true);
+    } catch (error) { toast(error.message); }
+  });
+  $("#call-share-text", sheet).addEventListener("click", async () => {
+    const text = notes.value.trim();
+    if (!text) return toast("Es gibt noch keinen Text.");
+    if (navigator.share) { try { await navigator.share({ text }); return; } catch { return; } }
+    copyText(text); toast("Kopiert");
+  });
+}
+
+// Microphone button for a text field. iOS offers no speech recognition to apps on the home screen;
+// there the dictation key of the iPhone keyboard does the job, so the field is focused instead.
+function bindMic(button, field, changed) {
+  const useKeyboard = () => {
+    field.focus();
+    toast("Zum Diktieren auf das Mikrofon der iPhone-Tastatur tippen (unten rechts).");
+  };
+  button.addEventListener("click", () => {
+    if (dictation.active) return dictation.stop();
+    if (!dictation.usable) return useKeyboard();
+    const base = field.value.trimEnd();
+    button.classList.add("rec");
+    dictation.start({
+      onText: (t) => { field.value = base ? base + " " + t : t; changed?.(); },
+      onEnd: () => button.classList.remove("rec"),
+      onBlocked: useKeyboard,
+    });
   });
 }
 
@@ -2091,7 +2138,7 @@ function cacheSuggestions(c, items) {
   store.set("sugCache", sugCache);
 }
 async function prefetchSuggestions() {
-  if (prefetching || !store.get("anthropicKey", null)) return;
+  if (prefetching || !hasKey()) return;
   const rank = { urgent: 0, normal: 1, low: 2 };
   const todo = state.conversations
     .filter((c) => !c.isArchived && c.unreadCount > 0 && lastMsg(c) && !lastMsg(c).isOutgoing && !cachedSuggestions(c))
@@ -2132,26 +2179,26 @@ async function triage(ids) {
 // ---------------------------------------------------------------------------
 
 const screen = $("#screen");
-const ui = { tab: "inbox", filter: "all", platform: null, search: "", chatID: null, editing: null };
+const ui = { tab: "inbox", filter: "all", search: "", chatID: null, editing: null };
 const view = { update() {} };
 
-function avatar(platform) {
-  const p = PLATFORMS[platform] || PLATFORMS.matrix;
-  return `<div class="avatar" style="background:${p.color}" aria-label="${esc(p.name)}">${esc(p.abbr)}</div>`;
+const icon = (name, cls = "") => `<svg class="ic ${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+const channelDot = (id) => `<i class="dot" style="background:${PLATFORMS[id].color}">${esc(PLATFORMS[id].abbr)}</i>`;
+
+// Initials in the contact's colour with a small badge for the messenger.
+function avatar(c) {
+  const p = PLATFORMS[c.platform] || PLATFORMS.matrix;
+  return `<div class="avatar" style="background:${avatarColor(c.title)}">${esc(initials(c.title))}<i style="background:${p.color}" title="${esc(p.name)}">${esc(p.abbr)}</i></div>`;
 }
 
 function updateBadge() {
   const unread = state.conversations.filter((c) => !c.isArchived).reduce((n, c) => n + c.unreadCount, 0);
-  const badge = $("#unread-badge");
-  badge.hidden = unread === 0;
-  badge.textContent = unread;
-  const tasksBadge = $("#tasks-badge");
   const openTasks = state.tasks.filter((t) => !t.done).length;
-  if (tasksBadge) { tasksBadge.hidden = openTasks === 0; tasksBadge.textContent = openTasks; }
+  for (const [id, n] of [["#unread-badge", unread], ["#tasks-badge", openTasks]]) { $(id).hidden = !n; $(id).textContent = n; }
   // Number on the home-screen icon (iOS 16.4+ for installed web apps).
   try {
-    if (unread && navigator.setAppBadge) navigator.setAppBadge(unread);
-    else if (navigator.clearAppBadge) navigator.clearAppBadge();
+    if (unread && navigator.setAppBadge) navigator.setAppBadge(unread).catch(() => {});
+    else if (navigator.clearAppBadge) navigator.clearAppBadge().catch(() => {});
   } catch { /* not supported */ }
 }
 
@@ -2163,7 +2210,6 @@ function visibleConversations() {
     if (ui.filter === "archived" ? !c.isArchived : c.isArchived) return false;
     if (ui.filter === "unread" && !c.unreadCount) return false;
     if (ui.filter === "urgent" && c.priority !== "urgent") return false;
-    if (ui.platform && c.platform !== ui.platform) return false;
     return !q || c.title.toLowerCase().includes(q) || c.messages.some((m) => m.text.toLowerCase().includes(q) || (m.attachment?.name || "").toLowerCase().includes(q));
   });
 }
@@ -2172,40 +2218,39 @@ function renderInbox() {
   screen.innerHTML = `
     <div class="header">
       <div class="header-row">
-        <h1>Posteingang</h1>
-        <button class="icon-btn" id="btn-new" title="Neuer Chat / Kontakt einladen">✏️</button>
-        <button class="icon-btn" id="btn-readall" title="Neue Nachrichten vorlesen">🔊</button>
-        <button class="icon-btn" id="btn-refresh" title="Aktualisieren">⟳</button>
-        <button class="icon-btn" id="btn-triage" title="KI-Sortierung">✨</button>
+        <h1>Chats</h1>
+        <button class="icon-btn" id="btn-readall" aria-label="Neue Nachrichten vorlesen">${icon("speaker")}</button>
+        <button class="icon-btn" id="btn-refresh" aria-label="Aktualisieren">${icon("refresh")}</button>
+        <button class="head-btn solid" id="btn-new">${icon("edit")}<span>Neu</span></button>
       </div>
-      <input class="search" id="search" type="search" placeholder="Chats und Nachrichten durchsuchen" value="${esc(ui.search)}">
+      <input class="search" id="search" type="search" placeholder="Chats durchsuchen" value="${esc(ui.search)}">
       <div class="chips" id="chips"></div>
     </div>
-    <div id="triage-banner"></div>
     <div class="scroll" id="list"></div>`;
   $("#search").addEventListener("input", (e) => { ui.search = e.target.value; fillInbox(); });
-  $("#btn-refresh").addEventListener("click", () => refresh());
-  $("#btn-new").addEventListener("click", () => newChatSheet());
-  $("#btn-readall").addEventListener("click", () => (reader.speaking ? reader.stop() : readAllNew()));
-  $("#btn-triage").addEventListener("click", () => {
-    if (!hasKey()) return handOff(openChatsAsText(), "briefing", "Offene Chats");
-    triage();
+  $("#btn-refresh").addEventListener("click", async () => {
+    await refresh(true);
+    const problems = Object.values(state.accountErrors);
+    toast(problems.length ? problems[0] : "Alles aktuell");
   });
+  $("#btn-new").addEventListener("click", newChatSheet);
+  $("#btn-readall").addEventListener("click", () => (reader.speaking ? reader.stop() : readAllNew()));
   $("#chips").addEventListener("click", (e) => {
-    const b = e.target.closest("button");
-    if (!b) return;
-    if (b.dataset.filter) ui.filter = b.dataset.filter;
-    if (b.dataset.platform) ui.platform = ui.platform === b.dataset.platform ? null : b.dataset.platform;
-    fillInbox();
+    const b = e.target.closest("[data-filter]");
+    if (b) { ui.filter = b.dataset.filter; fillInbox(); }
   });
   $("#list").addEventListener("click", (e) => {
+    const go = e.target.closest("[data-go]")?.dataset.go;
+    if (go === "new") return newChatSheet();
+    if (go === "import") return importContacts();
+    if (go === "bot") { ui.tab = "accounts"; ui.editing = newAccount("telegramBot"); return render(); }
+    if (go === "accounts") { ui.tab = "accounts"; return render(); }
+    if (go === "install") return installSheet();
     const action = e.target.closest("[data-action]");
     if (action) {
-      e.stopPropagation();
       const c = state.conversations.find((x) => convID(x) === action.dataset.id);
       if (!c) return;
-      if (action.dataset.action === "pin") { c.isPinned = !c.isPinned; sortConversations(); }
-      if (action.dataset.action === "archive") c.isArchived = !c.isArchived;
+      if (action.dataset.action === "archive") { c.isArchived = !c.isArchived; toast(c.isArchived ? "Archiviert – unter „Archiv“ zu finden" : "Zurückgeholt"); }
       if (action.dataset.action === "read") markRead(action.dataset.id);
       if (action.dataset.action === "delete") deleteChat(action.dataset.id);
       save();
@@ -2218,42 +2263,53 @@ function renderInbox() {
   fillInbox();
 }
 
+function inboxNotices() {
+  const problems = state.accounts.filter((a) => a.enabled && state.accountErrors[a.id]);
+  return (isIOS && !isStandalone ? `<button class="notice" data-go="install">${icon("import")}<span><b>OS auf den Home-Bildschirm legen</b>In Safari löscht das iPhone gespeicherte Daten nach 7 Tagen ohne Nutzung. Als App bleiben sie erhalten.</span></button>` : "")
+    + problems.map((a) => `<button class="notice bad" data-go="accounts">${icon("alert")}<span><b>${esc(a.name)} ist nicht verbunden</b>${esc(state.accountErrors[a.id])}</span></button>`).join("");
+}
+
 function fillInbox() {
-  const filters = { all: "Alle", unread: "Ungelesen", urgent: "Dringend", archived: "Archiv" };
-  const used = [...new Set(state.conversations.map((c) => c.platform))];
-  $("#chips").innerHTML =
-    Object.entries(filters).map(([k, v]) => `<button class="chip ${ui.filter === k ? "on" : ""}" data-filter="${k}">${v}</button>`).join("") +
-    used.map((p) => `<button class="chip ${ui.platform === p ? "on" : ""}" data-platform="${esc(p)}">${esc(PLATFORMS[p]?.name || p)}</button>`).join("");
-  $("#btn-triage").disabled = state.triaging;
-  $("#btn-refresh").disabled = state.refreshing;
-  const installHint = isIOS && !isStandalone && !store.get("hintDismissed", false)
-    ? `<div class="banner hint"><span>📲 Tipp: In Safari auf Teilen □↑ → „Zum Home-Bildschirm“ – dann läuft OS wie eine App.</span><button class="icon-btn" id="hint-x">✕</button></div>` : "";
-  $("#triage-banner").innerHTML = installHint + (state.triaging ? `<div class="banner">✨ KI sortiert nach Dringlichkeit …</div>` : "");
-  $("#hint-x")?.addEventListener("click", () => { store.set("hintDismissed", true); fillInbox(); });
+  if (!$("#list")) return;
+  const filters = { all: "Alle", unread: "Ungelesen", ...(hasKey() ? { urgent: "Dringend" } : {}), archived: "Archiv" };
+  $("#chips").hidden = !state.conversations.length;
+  $("#chips").innerHTML = Object.entries(filters).map(([k, v]) => `<button class="chip ${ui.filter === k ? "on" : ""}" data-filter="${k}">${v}</button>`).join("");
   const list = visibleConversations();
-  $("#list").innerHTML = list.length ? list.map((c) => {
+  const rows = list.map((c) => {
     const id = convID(c), last = lastMsg(c);
+    const preview = c.draft ? `<em>Entwurf:</em> ${esc(c.draft)}`
+      : last ? (last.isOutgoing ? "Ich: " : "") + esc(last.text || (last.attachment ? attachmentLabel(last.attachment) : "")) : "Noch keine Nachricht";
     return `<div class="row" data-open="${esc(id)}" role="button">
-      ${avatar(c.platform)}
+      ${avatar(c)}
       <div class="row-main">
         <div class="row-top">
-          <span class="row-title">${c.isPinned ? "📌 " : ""}${esc(c.title)}</span>
+          <span class="row-title">${c.isPinned ? icon("pin", "sm") : ""}${esc(c.title)}</span>
           <span class="row-time ${c.unreadCount ? "new" : ""}">${last ? timeLabel(last.date) : ""}</span>
         </div>
         ${c.aiSummary ? `<div class="row-ai">${c.priority ? `<span class="tag ${c.priority}">${PRIORITY_LABEL[c.priority]}</span>` : ""}<span>${esc(c.aiSummary)}</span></div>` : ""}
         <div class="row-bottom">
-          <div class="row-preview">${last ? (last.isOutgoing ? "Ich: " : "") + (last.attachment ? fileIcon(last.attachment) + " " + esc(last.text || attachmentLabel(last.attachment)) : esc(last.text)) : ""}</div>
+          <div class="row-preview">${preview}</div>
           ${c.unreadCount ? `<span class="count">${c.unreadCount}</span>` : ""}
         </div>
         <div class="row-actions">
-          <button class="mini" data-action="pin" data-id="${esc(id)}">${c.isPinned ? "Lösen" : "Anheften"}</button>
+          ${c.unreadCount ? `<button class="mini" data-action="read" data-id="${esc(id)}">Gelesen</button>` : ""}
           <button class="mini" data-action="archive" data-id="${esc(id)}">${c.isArchived ? "Zurückholen" : "Archivieren"}</button>
           <button class="mini danger" data-action="delete" data-id="${esc(id)}">Löschen</button>
-          ${c.unreadCount ? `<button class="mini" data-action="read" data-id="${esc(id)}">Gelesen</button>` : ""}
         </div>
       </div>
     </div>`;
-  }).join("") : `<div class="empty"><div class="big">📭</div><p>${ui.search ? "Keine Treffer" : "Keine Nachrichten"}</p><p>Verbinden Sie Messenger unter „Konten“ oder laden Sie Kontakte über ✏️ ein.</p></div>`;
+  }).join("");
+  const start = `<div class="start">
+      <h3>Schreiben Sie Ihre erste Nachricht</h3>
+      <p>Kontakt wählen, Text tippen oder von der KI schreiben lassen, Weg wählen. OS öffnet WhatsApp, SMS, Telegram, Signal oder E-Mail mit dem fertigen Text.</p>
+      <button class="primary" data-go="new">Neue Nachricht</button>
+      <button class="sheet-btn center" data-go="import">Kontakte vom iPhone importieren</button>
+      <h3>Nachrichten direkt in OS empfangen</h3>
+      <p>Dafür brauchen Sie einen Telegram-Bot für die Firma. Kunden schreiben ihm, Sie antworten hier.</p>
+      <button class="sheet-btn center" data-go="bot">Telegram-Bot verbinden</button>
+    </div>`;
+  $("#list").innerHTML = inboxNotices() + (rows || (state.conversations.length
+    ? `<div class="empty"><p>${ui.search ? "Keine Treffer" : ui.filter === "archived" ? "Das Archiv ist leer" : "Hier ist nichts offen"}</p></div>` : start));
   updateBadge();
 }
 
@@ -2265,82 +2321,110 @@ const EMOJIS = ["👍", "🙏", "✅", "👌", "😊", "🙂", "😀", "😅", "
   "🚧", "🚚", "💧", "⚡", "☀️", "🌧️", "❄️", "✍️", "💶", "🕐", "👷", "🦺", "🪜", "🛠️", "📦", "🔑"];
 
 function openChat(id) {
+  if (!state.conversations.some((c) => convID(c) === id)) return toast("Dieser Chat ist nicht mehr vorhanden.");
+  const nested = !!ui.chatID;
   ui.chatID = id;
-  chatUI.pending.forEach((p) => URL.revokeObjectURL(p.url));
+  // iOS may unload OS while WhatsApp or Claude is open; the chat is reopened on return.
+  store.set("lastChat", { id, at: Date.now() });
+  chatUI.pending.forEach((p) => p.url && URL.revokeObjectURL(p.url));
   Object.assign(chatUI, { suggestions: [], thinking: false, sending: false, tone: state.profile.defaultTone, instruction: "", pending: [] });
   document.body.classList.add("in-chat");
-  history.pushState({ chat: id }, "");
+  history[nested ? "replaceState" : "pushState"]({ chat: id }, "");
   renderChat();
   markRead(id);
   const c = currentChat();
-  const cached = c && cachedSuggestions(c);
+  const cached = cachedSuggestions(c);
   if (cached) { chatUI.suggestions = cached; fillSuggestions(); }
-  else if (c && lastMsg(c) && !lastMsg(c).isOutgoing && store.get("anthropicKey", null)) generate();
+  else if (lastMsg(c) && !lastMsg(c).isOutgoing && hasKey()) generate();
 }
 
 function closeChat() {
   dictation.stop();
   player.pause();
   playingID = null;
+  const c = currentChat();
+  // A chat opened by mistake leaves nothing behind.
+  if (c && isPhoneChat(c) && !c.messages.length && !c.draft && !c.note) { state.conversations = state.conversations.filter((x) => x !== c); save(); }
   ui.chatID = null;
+  store.set("lastChat", null);
   document.body.classList.remove("in-chat");
   render();
 }
 
 const currentChat = () => state.conversations.find((c) => convID(c) === ui.chatID);
 
+// Puts text into the message field (and keeps it if OS is unloaded meanwhile).
+function setDraft(c, text) {
+  c.draft = text;
+  save();
+  const draft = $("#draft");
+  if (!draft || ui.chatID !== convID(c)) return openChat(convID(c));
+  draft.value = text;
+  draft.dispatchEvent(new Event("input"));
+}
+
+let draftTimer;
+function rememberDraft(c, text) {
+  c.draft = text;
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(save, 400);
+}
+
 function renderChat() {
   const c = currentChat();
   if (!c) return closeChat();
-  const p = PLATFORMS[c.platform] || PLATFORMS.matrix;
+  const phone = isPhoneChat(c), contact = contactOf(c);
+  const menuRow = (attr, name, label) => `<button ${attr}>${icon(name)}${label}</button>`;
   screen.innerHTML = `
-    <div class="header">
+    <div class="header chat-head">
       <div class="header-row">
-        <button class="icon-btn back" id="btn-back" aria-label="Zurück">‹</button>
-        <div class="title-block"><h2>${esc(c.title)}</h2><div class="sub" style="color:${p.color}">${esc(p.name)}</div></div>
-        <button class="icon-btn" id="btn-call" title="Video- oder Sprachanruf">📹</button>
-        <button class="icon-btn" id="btn-read" title="Vorlesen">🔊</button>
-        <button class="icon-btn" id="btn-ai" title="KI-Leiste">✨</button>
-        <button class="icon-btn" id="btn-more" title="Mehr">•••</button>
+        <button class="icon-btn" id="btn-back" aria-label="Zurück">${icon("back")}</button>
+        <button class="title-block" id="btn-title"><h2>${esc(c.title)}</h2><div class="sub" id="chat-sub"></div></button>
+        ${contact?.phone ? `<button class="icon-btn" id="btn-tel" aria-label="Anrufen">${icon("phone")}</button>` : ""}
+        <button class="icon-btn" id="btn-call" aria-label="Videoanruf">${icon("video")}</button>
+        <button class="icon-btn" id="btn-more" aria-label="Mehr">${icon("dots")}</button>
       </div>
-      ${c.note ? `<div class="note-line" id="note-line">📝 ${esc(c.note)}</div>` : ""}
+      ${c.note ? `<button class="note-line" id="note-line">${icon("note", "sm")} ${esc(c.note)}</button>` : ""}
     </div>
     <div class="chat-wrap">
       <div class="messages" id="messages"></div>
-      <div class="ai-panel" id="ai-panel">
-        <div class="ai-head">✨ KI-Antwortvorschläge<span class="spacer"></span>
-          <select id="tone">${Object.entries(TONES).map(([k, v]) => `<option value="${k}" ${chatUI.tone === k ? "selected" : ""}>${v}</option>`).join("")}</select>
-          <button class="icon-btn" id="btn-gen" title="Neu erstellen">⟳</button>
+      ${hasKey() ? `<div class="ai-panel" id="ai-panel">
+        <div class="ai-head">${icon("sparkles", "sm")} Vorschläge<span class="spacer"></span>
+          <select id="tone" aria-label="Tonfall">${Object.entries(TONES).map(([k, v]) => `<option value="${k}" ${chatUI.tone === k ? "selected" : ""}>${v}</option>`).join("")}</select>
+          <button class="icon-btn" id="btn-gen" aria-label="Neu erstellen">${icon("refresh")}</button>
         </div>
         <div class="instr-row">
-          <input class="ai-instr" id="instr" placeholder="Was antworten? Tippen oder 🎤" enterkeyhint="go">
-          <button class="mic-inline" id="btn-instr-mic" title="Vorgabe sprechen – die KI formuliert">🎤</button>
+          <input class="ai-instr" id="instr" placeholder="Was antworten? (optional)" enterkeyhint="go">
+          <button class="mic-inline" id="btn-instr-mic" aria-label="Vorgabe sprechen">${icon("mic")}</button>
         </div>
         <div id="sugs"></div>
+      </div>` : ""}
+      <div class="quick">
+        ${hasKey() ? "" : `<button id="btn-ki">${icon("sparkles", "sm")} Antwort mit KI</button>`}
+        ${phone ? `<button id="btn-paste">${icon("paste", "sm")} Nachricht einsetzen</button>` : ""}
+        <button id="btn-tpl">${icon("list", "sm")} Textbausteine</button>
+        <button id="btn-wand">${icon("wand", "sm")} Text verbessern</button>
       </div>
-      <div class="menu" id="menu" hidden>${Object.entries(assistant.REWRITES).map(([k, [label]]) => `<button data-rewrite="${k}">${label}</button>`).join("")}<button data-speak-draft>🔊 Entwurf vorlesen</button></div>
+      <div class="menu" id="menu" hidden>${hasKey() ? Object.entries(assistant.REWRITES).map(([k, [label]]) => `<button data-rewrite="${k}">${label}</button>`).join("") : `<button data-rewrite-ki>${icon("sparkles")}Mit KI verbessern</button>`}<button data-speak-draft>${icon("speaker")}Entwurf vorlesen</button></div>
       <div class="menu" id="tpl-menu" hidden>${state.templates.map((t, i) => `<button data-tpl="${i}">${esc(t.title)}</button>`).join("") || `<button disabled>Keine Textbausteine</button>`}</div>
       <div class="menu" id="att-menu" hidden>
-        <button data-pick="camera">📷 Kamera</button>
-        <button data-pick="photos">🖼 Fotos &amp; Videos</button>
-        <button data-pick="files">📄 Dokument (PDF, Plan, Excel …)</button>
-        <button data-pick="voice">🎙 Sprachnachricht aufnehmen</button>
+        ${menuRow(`data-pick="camera"`, "camera", "Kamera")}${menuRow(`data-pick="photos"`, "image", "Fotos und Videos")}
+        ${menuRow(`data-pick="files"`, "file", "Dokument (PDF, Plan, Excel)")}${menuRow(`data-pick="voice"`, "mic", "Sprachnachricht aufnehmen")}
       </div>
       <input type="file" id="pick-camera" accept="image/*" capture="environment" hidden>
       <input type="file" id="pick-photos" accept="image/*,video/*" multiple hidden>
       <input type="file" id="pick-files" multiple hidden>
       <div class="emoji-panel" id="emoji-panel" hidden></div>
       <div class="pending" id="pending" hidden></div>
+      ${phone ? `<div class="channels" id="channels" role="group" aria-label="Senden über"></div>` : ""}
       <div class="composer">
-        <button class="wand" id="btn-att" title="Foto oder Dokument anhängen">＋</button>
-        <button class="wand" id="btn-tpl" title="Textbausteine">📋</button>
-        <button class="wand" id="btn-wand" title="Entwurf mit KI überarbeiten">🪄</button>
+        <button class="tool" id="btn-att" aria-label="Foto oder Dokument anhängen">${icon("plus")}</button>
         <div class="draft-wrap">
-          <textarea id="draft" rows="1" placeholder="Nachricht an ${esc(p.name)}"></textarea>
-          <button class="mic-btn" id="btn-mic" title="Spracheingabe">🎤</button>
-          <button class="emoji-btn" id="btn-emoji" title="Emoji">😊</button>
+          <textarea id="draft" rows="1" placeholder="Nachricht">${esc(c.draft || "")}</textarea>
+          <button class="tool" id="btn-emoji" aria-label="Emoji">${icon("smile")}</button>
+          <button class="tool" id="btn-mic" aria-label="Diktieren">${icon("mic")}</button>
         </div>
-        <button class="send" id="btn-send" title="Senden">↑</button>
+        <button class="send" id="btn-send" aria-label="Senden">${icon("send")}</button>
       </div>
     </div>`;
 
@@ -2351,37 +2435,60 @@ function renderChat() {
     $("#btn-wand").disabled = empty || chatUI.thinking;
   };
   const autosize = () => { draft.style.height = "auto"; draft.style.height = Math.min(draft.scrollHeight, 160) + "px"; syncButtons(); };
-  draft.addEventListener("input", autosize);
-  $("#btn-back").addEventListener("click", () => history.back());
-  $("#btn-ai").addEventListener("click", () => { const el = $("#ai-panel"); el.hidden = !el.hidden; });
-  $("#tone").addEventListener("change", (e) => { chatUI.tone = e.target.value; });
-  $("#instr").addEventListener("input", (e) => { chatUI.instruction = e.target.value; });
-  $("#instr").addEventListener("keydown", (e) => { if (e.key === "Enter") generate(); });
-  $("#btn-gen").addEventListener("click", generate);
-  $("#sugs").addEventListener("click", (e) => {
-    if (e.target.closest("[data-subscription]")) return openSubscriptionAssistant(currentChat());
-    const b = e.target.closest("[data-sug]");
-    if (!b) return;
-    draft.value = chatUI.suggestions[+b.dataset.sug].text;
-    autosize();
-    draft.focus();
+  const typed = () => { autosize(); rememberDraft(c, draft.value); };
+  const setText = (t) => { draft.value = t; typed(); };
+  draft.addEventListener("input", typed);
+
+  const fillChannels = () => {
+    const now = PLATFORMS[c.platform] || PLATFORMS.matrix;
+    $("#chat-sub").textContent = phone ? `Senden über ${CHANNELS[c.platform]?.name || now.name}` : c.platform === "telegram" ? "Telegram-Bot" : now.name;
+    $("#chat-sub").style.color = `color-mix(in srgb, ${now.color} 70%, var(--text))`;
+    if (phone) $("#channels").innerHTML = channelsFor(contact).map((id) => `<button data-via="${id}" class="${id === c.platform ? "on" : ""}" aria-pressed="${id === c.platform}">${channelDot(id)}${CHANNELS[id].name}</button>`).join("");
+  };
+  fillChannels();
+  $("#channels")?.addEventListener("click", (e) => {
+    const via = e.target.closest("[data-via]")?.dataset.via;
+    if (via) { c.platform = via; save(); fillChannels(); }
   });
+
+  $("#btn-back").addEventListener("click", () => history.back());
+  $("#btn-title").addEventListener("click", () => (contact ? contactSheet(contact) : chatMenu()));
+  $("#btn-tel")?.addEventListener("click", () => phoneCall(contact));
+  $("#btn-call").addEventListener("click", () => callSheet({ c }));
+  $("#btn-more").addEventListener("click", chatMenu);
+  $("#btn-ki")?.addEventListener("click", () => replyWithKI(c));
+  $("#btn-paste")?.addEventListener("click", () => pasteText(`Nachricht von ${c.title}`, (t) => {
+    c.messages.push({ id: uuid(), senderName: c.title, text: t, date: Date.now(), isOutgoing: false, via: c.platform });
+    sortConversations(); save(); fillMessages(true);
+    if (hasKey()) generate();
+  }));
+
+  // Panel for automatic suggestions, only with an own API key.
+  $("#tone")?.addEventListener("change", (e) => { chatUI.tone = e.target.value; });
+  $("#instr")?.addEventListener("input", (e) => { chatUI.instruction = e.target.value; });
+  $("#instr")?.addEventListener("keydown", (e) => { if (e.key === "Enter") generate(); });
+  $("#btn-gen")?.addEventListener("click", generate);
+  $("#sugs")?.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-sug]");
+    if (b) setText(chatUI.suggestions[+b.dataset.sug].text);
+  });
+  if ($("#btn-instr-mic")) bindMic($("#btn-instr-mic"), $("#instr"), () => { chatUI.instruction = $("#instr").value; });
+
   const menus = ["#menu", "#tpl-menu", "#att-menu", "#emoji-panel"];
   const toggle = (sel) => menus.forEach((m) => { $(m).hidden = m === sel ? !$(m).hidden : true; });
   $("#btn-wand").addEventListener("click", () => toggle("#menu"));
   $("#btn-tpl").addEventListener("click", () => toggle("#tpl-menu"));
   $("#btn-att").addEventListener("click", () => toggle("#att-menu"));
   $("#btn-emoji").addEventListener("click", () => { fillEmojis(); toggle("#emoji-panel"); });
+  $("#messages").addEventListener("click", () => toggle(null));
   $("#emoji-panel").addEventListener("click", (e) => {
-    const b = e.target.closest("[data-emoji]");
-    if (!b) return;
-    const emoji = b.dataset.emoji;
+    const emoji = e.target.closest("[data-emoji]")?.dataset.emoji;
+    if (!emoji) return;
     const start = draft.selectionStart ?? draft.value.length, end = draft.selectionEnd ?? start;
     draft.value = draft.value.slice(0, start) + emoji + draft.value.slice(end);
     draft.selectionStart = draft.selectionEnd = start + emoji.length;
-    const recent = [emoji, ...store.get("recentEmojis", []).filter((x) => x !== emoji)].slice(0, 8);
-    store.set("recentEmojis", recent);
-    autosize();
+    store.set("recentEmojis", [emoji, ...store.get("recentEmojis", []).filter((x) => x !== emoji)].slice(0, 8));
+    typed();
   });
   $("#att-menu").addEventListener("click", (e) => {
     const b = e.target.closest("[data-pick]");
@@ -2407,15 +2514,17 @@ function renderChat() {
     syncButtons();
   });
   $("#messages").addEventListener("click", (e) => {
-    const join = e.target.closest("[data-join]");
-    if (join) {
-      const link = meetingLink(join.dataset.join);
-      return link?.inApp ? joinCall(link.url, { conversationID: ui.chatID }) : window.open(join.dataset.join, "_blank", "noopener");
-    }
     const say = e.target.closest("[data-say]");
     if (say) {
-      const m = currentChat()?.messages.find((x) => x.id === say.dataset.say);
+      const m = c.messages.find((x) => x.id === say.dataset.say);
       return m && reader.speak(messageParts(m));
+    }
+    const drop = e.target.closest("[data-drop]");
+    if (drop) {
+      if (!confirm("Diesen Eintrag aus OS entfernen? In der anderen App ändert sich nichts.")) return;
+      c.messages = c.messages.filter((x) => x.id !== drop.dataset.drop);
+      save();
+      return fillMessages();
     }
     const play = e.target.closest("[data-play]");
     if (play) return togglePlay(play.dataset.play);
@@ -2427,91 +2536,77 @@ function renderChat() {
     if (!b) return;
     $("#tpl-menu").hidden = true;
     const text = state.templates[+b.dataset.tpl].text;
-    draft.value = draft.value.trim() ? draft.value.trimEnd() + " " + text : text;
-    autosize();
-    draft.focus();
+    setText(draft.value.trim() ? draft.value.trimEnd() + " " + text : text);
   });
-  $("#btn-more").addEventListener("click", chatMenu);
-  $("#btn-call").addEventListener("click", () => callMenu(currentChat()));
-  $("#btn-read").addEventListener("click", () => (reader.speaking ? reader.stop() : readChat(currentChat())));
-  const mic = $("#btn-mic");
-  mic.addEventListener("click", () => {
-    if (dictation.active) return dictation.stop();
-    const base = draft.value.trim();
-    mic.classList.add("rec");
-    reader.stop();
-    dictation.start({
-      onText: (t) => { draft.value = base ? base + " " + t : t; autosize(); },
-      onEnd: () => { mic.classList.remove("rec"); draft.focus(); },
-    });
-  });
-  const instrMic = $("#btn-instr-mic");
-  instrMic.addEventListener("click", () => {
-    if (dictation.active) return dictation.stop();
-    instrMic.classList.add("rec");
-    reader.stop();
-    dictation.start({
-      onText: (t) => { $("#instr").value = t; chatUI.instruction = t; },
-      onEnd: (t) => {
-        instrMic.classList.remove("rec");
-        if (t) { chatUI.instruction = t; generate(); }
-      },
-    });
-  });
+  bindMic($("#btn-mic"), draft, typed);
   $("#note-line")?.addEventListener("click", editNote);
   $("#menu").addEventListener("click", async (e) => {
-    if (e.target.closest("[data-speak-draft]")) {
-      $("#menu").hidden = true;
-      return reader.speak([{ text: draft.value }]);
-    }
-    const b = e.target.closest("[data-rewrite]");
-    if (b && !hasKey()) {
-      $("#menu").hidden = true;
-      return handOff(draft.value.trim(), "rewrite", "Entwurf");
-    }
+    const b = e.target.closest("button");
     if (!b) return;
     $("#menu").hidden = true;
+    if (b.hasAttribute("data-speak-draft")) return reader.speak([{ text: draft.value }]);
+    if (b.hasAttribute("data-rewrite-ki")) {
+      return kiSheet({ title: "Text verbessern", task: "rewrite", label: "Mit KI verbessern", back: "Verbesserten Text einsetzen",
+        intro: "Die KI korrigiert Rechtschreibung und Grammatik und formuliert professioneller.",
+        text: () => draft.value.trim(), onResult: (t) => setDraft(c, t) });
+    }
     chatUI.thinking = true; fillSuggestions(); syncButtons();
-    try {
-      draft.value = await assistant.rewrite(draft.value, b.dataset.rewrite, currentChat());
-      autosize();
-    } catch (error) { toast(error.message); }
+    try { setText(await assistant.rewrite(draft.value, b.dataset.rewrite, c)); } catch (error) { toast(error.message); }
     chatUI.thinking = false; fillSuggestions(); syncButtons();
   });
+
+  const sent = () => {
+    chatUI.pending.forEach((x) => x.url && URL.revokeObjectURL(x.url));
+    Object.assign(chatUI, { pending: [], suggestions: [], instruction: "" });
+    draft.value = ""; autosize(); c.draft = ""; save();
+    if ($("#instr")) $("#instr").value = "";
+    fillPending(); fillSuggestions(); fillMessages(true);
+  };
   $("#btn-send").addEventListener("click", async () => {
     const text = draft.value.trim();
     if (!text && !chatUI.pending.length) return;
-    chatUI.sending = true; syncButtons();
-    menus.forEach((m) => { $(m).hidden = true; });
+    dictation.stop();
+    toggle(null);
+    clearTimeout(draftTimer);
     try {
-      while (chatUI.pending.length) {
-        const item = chatUI.pending[0];
-        $("#pending").classList.add("busy");
-        await sendFile(ui.chatID, item.file);
-        chatUI.pending.shift();
-        if (item.url) URL.revokeObjectURL(item.url);
-        fillPending();
-        fillMessages(true);
+      if (phone) {
+        // No waiting before this point: iOS opens the other app only directly from the tap.
+        if (chatUI.pending.length) await shareToApp(c, chatUI.pending.map((x) => x.file), text);
+        else handOver(c, text);
+        return sent();
       }
-      $("#pending").classList.remove("busy");
-      if (text) await sendMessage(ui.chatID, text);
-      draft.value = ""; autosize();
-      chatUI.suggestions = []; chatUI.instruction = ""; $("#instr").value = "";
-      fillSuggestions(); fillMessages(true);
-    } catch (error) { toast(error.message); }
-    chatUI.sending = false; syncButtons();
+      chatUI.sending = true; syncButtons();
+      while (chatUI.pending.length) {
+        $("#pending")?.classList.add("busy");
+        await sendFile(convID(c), chatUI.pending[0].file);
+        const item = chatUI.pending.shift();
+        if (item.url) URL.revokeObjectURL(item.url);
+        fillPending(); fillMessages(true);
+      }
+      if (text) await sendMessage(convID(c), text);
+      chatUI.sending = false;
+      if (ui.chatID === convID(c)) sent();
+    } catch (error) {
+      if (error.name !== "AbortError") toast(error.message);
+    }
+    chatUI.sending = false;
+    $("#pending")?.classList.remove("busy");
+    if (ui.chatID === convID(c)) syncButtons();
   });
 
   view.update = () => { fillMessages(); fillSuggestions(); };
   fillMessages();
   fillSuggestions();
   fillPending();
-  syncButtons();
+  autosize();
 }
 
-// Without an API key: copy the chat and open the OS AI assistant on claude.ai,
-// which runs on the user's own Claude subscription.
+// ---------------------------------------------------------------------------
+// AI through the user's own Claude subscription: copy, open the assistant, bring the answer back.
+// ---------------------------------------------------------------------------
+
 const SUBSCRIPTION_ASSISTANT = "https://claude.ai/artifact/8ca7DPy66ztKt5MrnoNy7U";
+const hasKey = () => !!store.get("anthropicKey", null);
 
 function chatAsText(c) {
   const fmt = (ms) => new Date(ms).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
@@ -2520,41 +2615,99 @@ function chatAsText(c) {
   return `Chat: ${c.title} (${PLATFORMS[c.platform]?.name || ""})${c.note ? "\nNotiz: " + c.note : ""}\n${lines.join("\n")}`;
 }
 
-const hasKey = () => !!store.get("anthropicKey", null);
+// A real link, so Safari and the Claude app always open it; the tap copies the text first.
+const kiButtons = (task, label, back) => `
+  <a class="primary" data-ki-go href="${SUBSCRIPTION_ASSISTANT}#${task}" target="_blank" rel="noopener">${icon("sparkles")} ${esc(label)}</a>
+  ${back ? `<button class="sheet-btn center" data-ki-back>${esc(back)}</button>` : ""}`;
 
-// Copies `text` and opens the assistant with the task preselected (#reply, #actions, #protocol,
-// #rewrite, #photo, #briefing). Must run inside the tap so Safari allows the new window.
-async function handOff(text, task = "reply", what = "Chat") {
-  const url = `${SUBSCRIPTION_ASSISTANT}#${task}`;
-  const win = window.open(url, "_blank");
-  if (win) win.opener = null;
-  let copied = !text;
-  if (text) { try { await navigator.clipboard.writeText(text); copied = true; } catch { /* clipboard blocked */ } }
-  if (copied) {
-    if (text) toast(`✅ ${what} kopiert – im KI-Assistenten ins Feld tippen und „Einfügen“ wählen.`);
-  } else {
-    openSheet(`${what} kopieren`, `<p class="muted">Text markieren und kopieren, dann im KI-Assistenten einfügen.</p>
-      <textarea class="note-input protocol" readonly>${esc(text)}</textarea>
-      <a class="primary" style="text-align:center;text-decoration:none" href="${url}" target="_blank" rel="noopener">KI-Assistent öffnen</a>`);
-  }
-  if (!win && copied) {
-    openSheet("KI-Assistent öffnen", `<p class="muted">${esc(what)} ist kopiert. Assistent öffnen, ins Feld tippen und „Einfügen“ wählen.</p>
-      <a class="primary" style="text-align:center;text-decoration:none" href="${url}" target="_blank" rel="noopener">✨ KI-Assistent öffnen</a>`);
-  }
+function bindKI(root, { text, onResult, empty = "Es gibt noch keinen Text für die KI." }) {
+  $("[data-ki-go]", root)?.addEventListener("click", (e) => {
+    const value = text();
+    if (value === "") { e.preventDefault(); return toast(empty); }
+    if (value) { copyText(value); toast("Kopiert – beim KI-Assistenten ins Feld tippen und „Einsetzen“ wählen."); }
+  });
+  $("[data-ki-back]", root)?.addEventListener("click", () => pasteText("Text der KI einsetzen", onResult));
 }
 
-function openSubscriptionAssistant(c, task = "reply") {
-  return handOff(chatAsText(c), task);
+// One sheet for every AI job. ask: optional wish for the answer; onResult gets the pasted answer.
+function kiSheet({ title, intro, task, label, back, text, ask = false, onResult }) {
+  const sheet = openSheet(title, `
+    <p class="muted">${esc(intro)}</p>
+    ${ask ? `<textarea class="note-input short" id="ki-ask" placeholder="Was soll in der Antwort stehen? (optional)"></textarea>
+      <div class="group"><div class="field"><label for="ki-tone">Tonfall</label><select id="ki-tone">${Object.entries(TONES).map(([k, v]) => `<option value="${k}" ${state.profile.defaultTone === k ? "selected" : ""}>${v}</option>`).join("")}</select></div></div>` : ""}
+    ${kiButtons(task, label, back)}
+    <ol class="how"><li>Oben tippen: OS kopiert alles und öffnet Ihren KI-Assistenten.</li><li>Dort ins Feld tippen, „Einsetzen“ wählen und starten. Beim ersten Mal bei Claude anmelden.</li>${back ? `<li>Ergebnis kopieren, zu OS zurückkehren und „${esc(back)}“ tippen.</li>` : ""}</ol>`);
+  bindKI(sheet, {
+    text: () => {
+      const base = text();
+      const wish = $("#ki-ask", sheet)?.value.trim();
+      return ask ? `${base}\n\nTonfall: ${TONES[$("#ki-tone", sheet).value]}${wish ? `\nVorgabe für die Antwort: ${wish}` : ""}` : base;
+    },
+    onResult: (t) => { closeSheet(); onResult(t); },
+  });
 }
 
-// All open chats with unread or unanswered messages, for a briefing via the subscription.
+function replyWithKI(c) {
+  if (!c.messages.length) return toast("Zuerst die Nachricht des Kontakts einsetzen.");
+  kiSheet({ title: "Antwort mit KI", task: "reply", ask: true, label: "KI-Antwort erstellen", back: "Antwort der KI einsetzen",
+    intro: "Die KI liest den Chat und schreibt drei Antwortvorschläge. Läuft über Ihr Claude-Abo.",
+    text: () => chatAsText(c), onResult: (t) => setDraft(c, t) });
+}
+
+function actionsWithKI(c) {
+  kiSheet({ title: "Aufgaben und Termine", task: "actions", label: "Chat auswerten", back: "Ergebnis als Aufgaben speichern",
+    intro: "Die KI fasst den Chat zusammen und sucht Aufgaben und Termine heraus.",
+    text: () => chatAsText(c), onResult: (t) => importActions(t, convID(c)) });
+}
+
+function briefingWithKI() {
+  kiSheet({ title: "Tagesbriefing", task: "briefing", label: "Tagesbriefing erstellen", back: "Briefing in OS speichern",
+    intro: "Die KI liest alle offenen Chats und Aufgaben und sagt Ihnen, was heute wichtig ist.",
+    text: openChatsAsText, onResult: (t) => {
+      state.briefing = { text: t, created: Date.now() };
+      const added = importActions(t, "", true);
+      save();
+      view.update();
+      toast(added ? `Briefing gespeichert, ${added} neue ${added === 1 ? "Aufgabe" : "Aufgaben"}` : "Briefing gespeichert");
+    } });
+}
+
+function photoWithKI() {
+  kiSheet({ title: "Foto prüfen", task: "photo", label: "KI-Assistent öffnen", text: () => null,
+    intro: "Erst das Foto über „Teilen oder sichern“ auf dem iPhone speichern. Dann im KI-Assistenten „Foto hinzufügen“ wählen." });
+}
+
+// Reads the assistant's lists: "☐ Aufgabe (bis 03.10.2026)" and "📅 05.10.2026 09:00 – Termin, Ort".
+function parseActions(text) {
+  const iso = (d, m, y) => `${y}-${m.padStart(2, "0")}-${d.padStart(2, "0")}`;
+  const found = [];
+  for (const line of text.split("\n").map((l) => l.trim())) {
+    const appt = line.match(/^📅\s*(?:(\d{1,2})\.(\d{1,2})\.(\d{4})(?:,?\s+(\d{1,2}:\d{2}))?|Datum offen)\s*[–-]\s*(.+)$/u);
+    const task = line.match(/^(?:☐|- \[ \])\s*(.+?)(?:\s*\(bis (\d{1,2})\.(\d{1,2})\.(\d{4})[^)]*\))?$/u);
+    if (appt) found.push({ text: "Termin: " + appt[5], due: appt[1] ? iso(appt[1], appt[2], appt[3]) + (appt[4] ? "T" + appt[4].padStart(5, "0") : "") : "" });
+    else if (task) found.push({ text: task[1], due: task[2] ? iso(task[2], task[3], task[4]) : "" });
+  }
+  return found;
+}
+
+function importActions(text, conversationID, quiet = false) {
+  const found = parseActions(text);
+  const added = found.filter((x) => addTask({ ...x, conversation_id: conversationID }, true)).length;
+  if (quiet) return added;
+  if (!found.length) return toast("Im eingesetzten Text stehen keine Aufgaben. Im KI-Assistenten bitte „Alles kopieren“ tippen.");
+  toast(added ? `${added} ${added === 1 ? "Aufgabe" : "Aufgaben"} gespeichert, zu finden unter „Aufgaben“` : "Diese Aufgaben stehen schon in der Liste.");
+}
+
+// All chats that still need an answer plus the open tasks, for the daily briefing.
 function openChatsAsText() {
+  const fmt = (ms) => new Date(ms).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
   const open = state.conversations.filter((c) => !c.isArchived && lastMsg(c) && (c.unreadCount > 0 || !lastMsg(c).isOutgoing)).slice(0, 12);
-  return open.map((c) => {
-    const fmt = (ms) => new Date(ms).toLocaleString("de-DE", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+  const chats = open.map((c) => {
     const lines = unanswered(c).slice(-5).map((m) => `  [${fmt(m.date)}] ${m.senderName}: ${m.attachment ? "[" + attachmentLabel(m.attachment) + "] " : ""}${m.text}`);
     return `### ${c.title} (${PLATFORMS[c.platform]?.name || ""})${c.note ? " – Notiz: " + c.note : ""}\n${lines.join("\n")}`;
-  }).join("\n\n") || "Keine offenen Chats.";
+  });
+  const tasks = state.tasks.filter((t) => !t.done).map((t) => `- ${t.text}${t.due ? ` (fällig ${formatStart(t.due)})` : ""}`);
+  return [chats.join("\n\n"), tasks.length ? `### Offene Aufgaben\n${tasks.join("\n")}` : ""].filter(Boolean).join("\n\n");
 }
 
 function fillEmojis() {
@@ -2570,7 +2723,7 @@ function fillPending() {
   el.innerHTML = chatUI.pending.map((p, i) => `<div class="pend">
       ${p.url ? `<img src="${p.url}" alt="">` : `<span class="pend-icon">${fileIcon({ kind: kindFor(p.file.type), mime: p.file.type, name: p.file.name })}</span>`}
       <span class="pend-name">${esc(p.file.name)}<br><small>${formatSize(p.file.size)}</small></span>
-      <button data-unpend="${i}" aria-label="entfernen">✕</button>
+      <button data-unpend="${i}" aria-label="Entfernen">${icon("close", "sm")}</button>
     </div>`).join("");
 }
 
@@ -2579,12 +2732,12 @@ function attachmentHTML(m) {
   const cached = objectURLs.get(attKey(att));
   if (att.kind === "audio") {
     const playing = playingID === m.id;
-    return `<button class="att-audio ${playing ? "playing" : ""}" data-play="${esc(m.id)}"><span class="play-ic">${playing ? "❚❚" : "▶"}</span>
+    return `<button class="att-audio ${playing ? "playing" : ""}" data-play="${esc(m.id)}"><span class="play-ic">${playing ? icon("pause", "sm") : icon("play", "sm")}</span>
       <span class="wave">${"<i></i>".repeat(18)}</span><small>${esc(formatSize(att.size))}</small></button>`;
   }
   if (att.kind === "image") {
     return `<button class="att-img" data-att-msg="${esc(m.id)}">${cached
-      ? `<img src="${cached.url}" alt="Foto">` : `<span class="att-loading" data-att-load="${esc(m.id)}">🖼 Foto wird geladen …</span>`}</button>`;
+      ? `<img src="${cached.url}" alt="Foto">` : `<span class="att-loading" data-att-load="${esc(m.id)}">Foto wird geladen …</span>`}</button>`;
   }
   return `<button class="att-file" data-att-msg="${esc(m.id)}"><span class="att-icon">${fileIcon(att)}</span>
     <span><b>${esc(att.name || attachmentLabel(att))}</b><br><small>${esc([formatSize(att.size), att.mime.split("/")[1]?.toUpperCase()].filter(Boolean).join(" · "))}</small></span></button>`;
@@ -2604,7 +2757,7 @@ function hydrateAttachments(c) {
       img.onload = () => { if (nearBottom && box) box.scrollTop = box.scrollHeight; };
       el.replaceWith(img);
     } catch (error) {
-      el.textContent = "🖼 " + error.message;
+      el.textContent = error.message;
     }
   });
 }
@@ -2616,7 +2769,7 @@ async function openAttachment(messageID) {
   const att = m.attachment;
   let loaded;
   try {
-    toast("⏳ Wird geöffnet …");
+    toast("Wird geöffnet …");
     loaded = await loadAttachment(c, att);
     $("#toast").hidden = true;
   } catch (error) { return toast(error.message); }
@@ -2626,10 +2779,8 @@ async function openAttachment(messageID) {
       : att.kind === "video" ? `<video class="viewer-img" src="${loaded.url}" controls playsinline></video>`
       : att.kind === "audio" ? `<audio src="${loaded.url}" controls style="width:100%"></audio>`
       : `<div class="viewer-file">${fileIcon(att)}<div>${esc(name)}</div><div class="muted">${formatSize(loaded.blob.size)}</div></div>`}
-    <button class="primary" id="att-open">${att.kind === "file" ? "Öffnen" : "Teilen / Sichern"}</button>
-    ${att.kind === "image" && hasKey() ? `<button class="sheet-btn" id="att-ai" style="margin-top:8px">✨ Foto von der KI beschreiben lassen</button><div id="att-ai-out"></div>` : ""}
-    ${att.kind === "image" && !hasKey() ? `<button class="sheet-btn" id="att-sub" style="margin-top:8px">✨ Foto über Claude-Abo prüfen</button><p class="muted">Erst „Teilen / Sichern“ → „Bild sichern“, dann im KI-Assistenten „Foto hinzufügen“.</p>` : ""}`);
-  $("#att-sub", sheet)?.addEventListener("click", () => handOff("", "photo"));
+    <button class="primary" id="att-open">${att.kind === "file" ? "Öffnen" : "Teilen oder sichern"}</button>
+    ${att.kind === "image" ? `<button class="sheet-btn center" id="att-ai">${icon("sparkles")} Foto von der KI prüfen lassen</button><div id="att-ai-out"></div>` : ""}`);
   $("#att-open", sheet).addEventListener("click", async () => {
     const file = new File([loaded.blob], name, { type: att.mime || loaded.blob.type });
     if (navigator.canShare?.({ files: [file] })) {
@@ -2639,8 +2790,9 @@ async function openAttachment(messageID) {
     document.body.appendChild(a); a.click(); a.remove();
   });
   $("#att-ai", sheet)?.addEventListener("click", async (e) => {
-    e.target.disabled = true;
-    $("#att-ai-out", sheet).innerHTML = `<div class="thinking">⏳ Die KI sieht sich das Foto an …</div>`;
+    if (!hasKey()) return photoWithKI();
+    e.currentTarget.disabled = true;
+    $("#att-ai-out", sheet).innerHTML = `<div class="thinking">Die KI sieht sich das Foto an …</div>`;
     try {
       const small = await downscale(loaded.blob, 1568, 0.85);
       const out = await claudeJSON({ system: assistant.system(), maxTokens: 4000,
@@ -2666,15 +2818,22 @@ function fillMessages(forceBottom = false) {
   const box = $("#messages");
   if (!c || !box) return;
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-  const color = (PLATFORMS[c.platform] || PLATFORMS.matrix).color;
-  box.innerHTML = c.messages.map((m) => `
-    <div class="bubble ${m.isOutgoing ? "out" : ""}">
-      ${m.isOutgoing ? "" : `<div class="who" style="color:${color}">${esc(m.senderName)}</div>`}
+  const phone = isPhoneChat(c);
+  let day = "";
+  box.innerHTML = c.messages.map((m) => {
+    const label = new Date(m.date).toLocaleDateString("de-DE", { weekday: "long", day: "numeric", month: "long" });
+    const head = label !== day ? `<div class="day">${esc((day = label))}</div>` : "";
+    const link = meetingLink(m.text);
+    return `${head}<div class="bubble ${m.isOutgoing ? "out" : ""}">
+      ${m.isOutgoing || m.senderName === c.title ? "" : `<div class="who">${esc(m.senderName)}</div>`}
       ${m.attachment ? attachmentHTML(m) : ""}
       ${m.text ? `<div class="txt">${linkify(m.text)}</div>` : ""}
-      ${meetingLink(m.text) ? `<button class="join-btn" data-join="${esc(meetingLink(m.text).url)}">📹 Anruf beitreten</button>` : ""}
-      <div class="when">${m.isOutgoing ? "" : `<button class="say" data-say="${esc(m.id)}" aria-label="Vorlesen">🔊</button>`}${clock(m.date)}</div>
-    </div>`).join("");
+      ${link ? `<a class="join-btn" href="${esc(entrance(link))}" target="_blank" rel="noopener">Anruf beitreten</a>` : ""}
+      <div class="when">${phone ? `<button data-drop="${esc(m.id)}" aria-label="Eintrag entfernen">${icon("close", "sm")}</button>` : ""}${m.text ? `<button data-say="${esc(m.id)}" aria-label="Vorlesen">${icon("speaker", "sm")}</button>` : ""}<span>${m.isOutgoing && m.via ? `an ${esc(PLATFORMS[m.via]?.name || "App")} übergeben · ` : ""}${clock(m.date)}</span></div>
+    </div>`;
+  }).join("") || (phone ? `<div class="hint-box"><b>So funktioniert dieser Chat</b>
+      <p>Text schreiben und auf Senden tippen. OS öffnet ${esc(CHANNELS[c.platform]?.name || "die App")} mit dem fertigen Text, dort noch einmal „Senden“ tippen.</p>
+      <p>Antworten kommen in ${esc(CHANNELS[c.platform]?.name || "der App")} an. Damit die KI darauf antworten kann: Nachricht dort kopieren und hier „Nachricht einsetzen“ tippen.</p></div>` : "");
   if (forceBottom || atBottom || !box.dataset.scrolled) { box.scrollTop = box.scrollHeight; box.dataset.scrolled = "1"; }
   hydrateAttachments(c);
 }
@@ -2682,25 +2841,16 @@ function fillMessages(forceBottom = false) {
 function fillSuggestions() {
   const el = $("#sugs");
   if (!el) return;
-  if (chatUI.thinking) {
-    el.innerHTML = `<div class="thinking">⏳ Die KI schreibt Entwürfe …</div>`;
-  } else if (!store.get("anthropicKey", null)) {
-    el.innerHTML = `<button class="primary" data-subscription style="margin:4px 0 8px">✨ Antwortvorschläge über Claude-Abo</button>`;
-  } else {
-    el.innerHTML = chatUI.suggestions.length ? `<div class="sugs">${chatUI.suggestions.map((s, i) =>
+  el.innerHTML = chatUI.thinking ? `<div class="thinking">Die KI schreibt Entwürfe …</div>`
+    : chatUI.suggestions.length ? `<div class="sugs">${chatUI.suggestions.map((s, i) =>
       `<button class="sug" data-sug="${i}"><b>${esc(s.label)}</b><p>${esc(s.text)}</p></button>`).join("")}</div>` : "";
-  }
-  const gen = $("#btn-gen");
-  if (gen) gen.disabled = chatUI.thinking;
+  $("#btn-gen").disabled = chatUI.thinking;
 }
 
 async function generate() {
   const c = currentChat();
   if (!c || chatUI.thinking) return;
-  if (!hasKey()) {
-    const instruction = chatUI.instruction.trim();
-    return handOff(chatAsText(c) + (instruction ? `\n\nVorgabe für die Antwort: ${instruction}` : ""), "reply");
-  }
+  if (!hasKey()) return replyWithKI(c);
   chatUI.thinking = true;
   fillSuggestions();
   try {
@@ -2715,7 +2865,7 @@ async function generate() {
   fillSuggestions();
 }
 
-// --- Today (AI briefing) ----------------------------------------------------
+// --- Tasks and daily briefing -----------------------------------------------
 
 async function loadBriefing() {
   if (state.briefingLoading) return;
@@ -2734,151 +2884,119 @@ async function loadBriefing() {
   }
 }
 
-function renderToday() {
-  screen.innerHTML = `
-    <div class="header"><div class="header-row">
-      <h1>Heute</h1>
-      <button class="icon-btn" id="btn-readbrief" title="Briefing vorlesen">🔊</button>
-      <button class="icon-btn" id="btn-brief" title="Briefing aktualisieren">⟳</button>
-    </div><div class="muted" id="today-date"></div></div>
-    <div class="scroll" id="today"></div>`;
-  $("#btn-readbrief").addEventListener("click", () => (reader.speaking ? reader.stop() : readBriefing()));
-  $("#btn-brief").addEventListener("click", () => {
-    if (!hasKey()) return handOff(openChatsAsText(), "briefing", "Offene Chats");
-    loadBriefing();
-  });
-  $("#today").addEventListener("click", (e) => {
-    const open = e.target.closest("[data-open]");
-    if (open) return openChat(open.dataset.open);
-    if (state.briefing) handleActionClick(e, { tasks: state.briefing.todos, appointments: state.briefing.appointments });
-    if (e.target.closest("[data-goto]")) { ui.tab = e.target.closest("[data-goto]").dataset.goto; render(); }
-  });
-  view.update = fillToday;
-  fillToday();
-  const stale = !state.briefing || Date.now() - state.briefing.created > 2 * 3600e3;
-  if (stale && store.get("anthropicKey", null) && state.conversations.length) loadBriefing();
-  if (store.get("anthropicKey", null) && state.conversations.some((c) => c.unreadCount && !c.priority)) triage();
-}
-
-function fillToday() {
-  const el = $("#today");
-  if (!el) return;
-  $("#today-date").textContent = new Date().toLocaleDateString("de-DE", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
-  $("#btn-brief").disabled = state.briefingLoading;
-  const active = state.conversations.filter((c) => !c.isArchived);
-  const unread = active.reduce((n, c) => n + c.unreadCount, 0);
-  const urgent = active.filter((c) => c.priority === "urgent").length;
-  const openTasks = state.tasks.filter((t) => !t.done).length;
-  const hour = new Date().getHours();
-  const greet = hour < 11 ? "Guten Morgen" : hour < 18 ? "Guten Tag" : "Guten Abend";
-  const b = state.briefing;
-  const title = (id) => state.conversations.find((c) => convID(c) === id)?.title || "Chat";
-  let body = `<div class="hello">${greet}, ${esc(state.profile.ownerName.split(" ")[0])}</div>
-    <div class="stats">
-      <button class="stat" data-goto="inbox"><b>${unread}</b><span>Ungelesen</span></button>
-      <button class="stat ${urgent ? "hot" : ""}" data-goto="inbox"><b>${urgent}</b><span>Dringend</span></button>
-      <button class="stat" data-goto="tasks"><b>${openTasks}</b><span>Aufgaben</span></button>
-    </div>`;
-  if (state.briefingLoading) body += `<div class="card"><div class="thinking">⏳ Die KI erstellt Ihr Tagesbriefing …</div></div>`;
-  if (!store.get("anthropicKey", null)) {
-    body += `<div class="card"><div class="card-title">✨ Tagesbriefing über Ihr Claude-Abo</div><p class="muted">Kopiert alle offenen Chats und öffnet den KI-Assistenten – dort „Einfügen“ tippen.</p><button class="primary" id="brief-sub">Tagesbriefing erstellen</button></div>`;
-  } else if (b) {
-    body += `<div class="card"><div class="card-title">✨ Lagebild <span class="muted">· ${clock(b.created)} Uhr</span></div><p>${esc(b.summary)}</p></div>`;
-    if (b.urgent.length) body += `<div class="card"><div class="card-title">🔴 Heute reagieren</div>${b.urgent.map((u) =>
-      `<button class="action-item link" data-open="${esc(u.conversation_id)}"><div><div>${esc(title(u.conversation_id))}</div><div class="muted">${esc(u.reason)}</div></div><span>›</span></button>`).join("")}</div>`;
-    if (b.todos.length || b.appointments.length) body += `<div class="card">${actionListHTML({ tasks: b.todos, appointments: b.appointments })}</div>`;
-  } else if (!state.briefingLoading) {
-    body += `<div class="card"><p>Noch kein Briefing erstellt.</p><button class="primary" id="brief-now">✨ Briefing erstellen</button></div>`;
-  }
-  el.innerHTML = body;
-  $("#brief-now")?.addEventListener("click", loadBriefing);
-  $("#brief-sub")?.addEventListener("click", () => handOff(openChatsAsText(), "briefing", "Offene Chats"));
-}
-
-// --- Tasks -----------------------------------------------------------------
-
 function renderTasks() {
   screen.innerHTML = `
     <div class="header">
-      <div class="header-row"><h1>Aufgaben</h1></div>
-      <form id="task-form" class="task-form"><input id="task-input" class="search" placeholder="Neue Aufgabe …" enterkeyhint="done"><button class="primary small">＋</button></form>
+      <div class="header-row"><h1>Aufgaben</h1><button class="head-btn" id="btn-brief">${icon("sparkles")}<span>Briefing</span></button></div>
+      <form id="task-form" class="task-form"><input id="task-input" class="search" placeholder="Neue Aufgabe" enterkeyhint="done" aria-label="Neue Aufgabe">
+        <input id="task-due" class="search due" type="date" aria-label="Fällig am"><button class="primary small" aria-label="Aufgabe hinzufügen">${icon("plus")}</button></form>
     </div>
-    <div class="scroll" id="tasks"></div>`;
+    <div class="scroll"><div id="brief"></div><div id="tasks"></div></div>`;
+  $("#btn-brief").addEventListener("click", () => (hasKey() ? loadBriefing() : briefingWithKI()));
   $("#task-form").addEventListener("submit", (e) => {
     e.preventDefault();
     const text = $("#task-input").value.trim();
-    if (!text) return;
-    addTask({ text });
-    $("#task-input").value = "";
+    if (!text) return toast("Bitte zuerst die Aufgabe eintippen.");
+    addTask({ text, due: $("#task-due").value });
+    $("#task-input").value = ""; $("#task-due").value = "";
     fillTasks();
+  });
+  $("#brief").addEventListener("click", (e) => {
+    const open = e.target.closest("[data-open]");
+    if (open) return openChat(open.dataset.open);
+    if (e.target.closest("[data-hear]")) return reader.speaking ? reader.stop() : readBriefing();
+    if (e.target.closest("[data-clear]")) { state.briefing = null; save(); return fillTasks(); }
+    if (state.briefing?.todos) { handleActionClick(e, { tasks: state.briefing.todos, appointments: state.briefing.appointments }); fillTasks(); }
   });
   $("#tasks").addEventListener("click", (e) => {
     const t = state.tasks.find((x) => x.id === e.target.closest("[data-id]")?.dataset.id);
     if (!t) return;
     if (e.target.closest("[data-toggle]")) { t.done = !t.done; t.doneAt = Date.now(); }
     else if (e.target.closest("[data-del]")) state.tasks = state.tasks.filter((x) => x !== t);
-    else if (e.target.closest("[data-src]") && t.conversationID) return openChat(t.conversationID);
+    else if (e.target.closest("[data-src]")) return openChat(t.conversationID);
+    else if (e.target.closest("[data-cal]")) return calendarSheet({ title: t.text, start: t.due, conversation_id: t.conversationID });
+    else return;
     save();
     fillTasks();
     updateBadge();
   });
   view.update = fillTasks;
   fillTasks();
+  const stale = !state.briefing || Date.now() - state.briefing.created > 2 * 3600e3;
+  if (hasKey() && stale && state.conversations.some(lastMsg)) loadBriefing();
+}
+
+function briefingHTML() {
+  const b = state.briefing;
+  if (state.briefingLoading) return `<div class="card"><div class="thinking">Die KI erstellt Ihr Tagesbriefing …</div></div>`;
+  if (!b) return "";
+  const title = (id) => state.conversations.find((c) => convID(c) === id)?.title || "Chat";
+  const when = new Date(b.created).toDateString() === new Date().toDateString() ? `heute, ${clock(b.created)} Uhr` : timeLabel(b.created);
+  return `<div class="card"><div class="card-title">Tagesbriefing <span class="muted">${esc(when)}</span><span class="spacer"></span>
+      <button class="icon-btn" data-hear aria-label="Vorlesen">${icon("speaker")}</button><button class="icon-btn" data-clear aria-label="Ausblenden">${icon("close")}</button></div>
+    <p class="pre">${esc(b.text || b.summary)}</p>
+    ${(b.urgent || []).map((u) => `<button class="action-item link" data-open="${esc(u.conversation_id)}"><div><div>${esc(title(u.conversation_id))}</div><div class="muted">${esc(u.reason)}</div></div><span>›</span></button>`).join("")}
+    ${b.todos?.length || b.appointments?.length ? actionListHTML({ tasks: b.todos, appointments: b.appointments }) : ""}</div>`;
 }
 
 function fillTasks() {
   const el = $("#tasks");
   if (!el) return;
+  $("#brief").innerHTML = briefingHTML();
   const d = new Date(); // local date, not UTC
   const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   const byDue = (a, b) => (a.due || "9999").localeCompare(b.due || "9999") || b.created - a.created;
   const open = state.tasks.filter((t) => !t.done).sort(byDue);
   const done = state.tasks.filter((t) => t.done).sort((a, b) => (b.doneAt || 0) - (a.doneAt || 0)).slice(0, 20);
-  const row = (t) => `<div class="task ${t.done ? "done" : ""}" data-id="${t.id}">
-      <button class="check" data-toggle aria-label="erledigt">${t.done ? "✓" : ""}</button>
+  const row = (t) => `<div class="task ${t.done ? "done" : ""}" data-id="${esc(t.id)}">
+      <button class="check" data-toggle aria-label="${t.done ? "Wieder öffnen" : "Erledigt"}">${t.done ? icon("check", "sm") : ""}</button>
       <div class="task-main">
         <div>${esc(t.text)}</div>
-        <div class="muted">${t.due ? `<span class="${!t.done && t.due < today ? "overdue" : ""}">📅 ${esc(formatStart(t.due))}</span> ` : ""}${t.source ? `<button class="src" data-src>💬 ${esc(t.source)}</button>` : ""}</div>
+        <div class="muted">${t.due ? `<button class="src ${!t.done && t.due < today ? "overdue" : ""}" data-cal>${icon("calendar", "sm")} ${esc(formatStart(t.due))}</button> ` : ""}${t.source && state.conversations.some((c) => convID(c) === t.conversationID) ? `<button class="src" data-src>${icon("chat", "sm")} ${esc(t.source)}</button>` : ""}</div>
       </div>
-      <button class="del" data-del aria-label="löschen">✕</button>
+      <button class="icon-btn" data-del aria-label="Aufgabe löschen">${icon("trash")}</button>
     </div>`;
-  el.innerHTML = (open.length ? open.map(row).join("") : `<div class="empty"><div class="big">🎉</div><p>Keine offenen Aufgaben.</p><p>Im Chat über ••• → „Aufgaben erkennen“ oder im Tagesbriefing hinzufügen.</p></div>`)
+  el.innerHTML = (open.length ? open.map(row).join("") : `<div class="empty">${icon("check", "xl")}<h3>Keine offenen Aufgaben</h3><p>Oben eintippen oder in einem Chat über das Menü „Aufgaben und Termine erkennen“ wählen.</p></div>`)
     + (done.length ? `<div class="section-title">Erledigt</div>${done.map(row).join("")}` : "");
 }
 
 // --- Accounts --------------------------------------------------------------
 
+const newAccount = (kind) => ({ id: uuid(), kind, name: { matrix: "Eigener Server", telegramBot: "Telegram-Bot" }[kind], serverURL: "", username: "", enabled: true, isNew: true });
+
 function renderAccounts() {
   if (ui.editing) return renderAccountEditor();
   screen.innerHTML = `
-    <div class="header"><div class="header-row"><button class="icon-btn" id="btn-more">‹ Mehr</button></div><h1>Konten</h1></div>
+    <div class="header"><div class="header-row"><button class="icon-btn" id="btn-more" aria-label="Zurück">${icon("back")}</button><div class="title-block"><h2>Messenger verbinden</h2></div><span class="icon-btn"></span></div></div>
     <div class="scroll form">
-      <div class="section-title">Verbundene Konten</div>
+      <div class="section-title">Schreiben über Ihr iPhone</div>
+      <div class="group">
+        <div class="field"><div class="dots">${Object.keys(CHANNELS).map(channelDot).join("")}</div><span class="ok">Bereit</span></div>
+      </div>
+      <div class="footer">WhatsApp, SMS, E-Mail, Telegram, Signal, Instagram und Messenger funktionieren ohne Anmeldung in OS. Die App muss auf dem iPhone installiert sein. Antworten kommen dort an.</div>
+      <div class="section-title">Empfangen und antworten direkt in OS</div>
       <div class="group" id="acc-list"></div>
-      <div class="section-title">Konto hinzufügen</div>
-      <div class="group">${Object.entries(ACCOUNT_KINDS).map(([k, v]) => `<button class="btn-row" data-add="${k}">＋ ${esc(v)}</button>`).join("")}</div>
-      <div class="footer">WhatsApp, Signal, Instagram, Facebook Messenger, SMS und weitere Dienste werden über einen Matrix-Server mit Bridges angebunden (Anleitung im README). Apple erlaubt keiner App den direkten Zugriff auf fremde Messenger – dies ist der offiziell zulässige Weg.</div>
+      <div class="footer"><b>Telegram-Bot:</b> kostenlos, in 5 Minuten fertig. Kunden schreiben dem Bot Ihrer Firma, Sie antworten hier.<br><br>
+        <b>Eigener Server:</b> bringt WhatsApp, Signal, Instagram und Messenger komplett in OS. Dafür brauchen Sie einen gemieteten Linux-Server und eine Internetadresse. Apple und WhatsApp erlauben keiner App, fremde Nachrichten direkt auf dem iPhone mitzulesen.</div>
     </div>`;
   const fill = () => {
-    $("#acc-list").innerHTML = state.accounts.length ? state.accounts.map((a) => `
-      <button class="btn-row" data-edit="${esc(a.id)}" style="color:var(--text)">
-        <div>${esc(a.name)} <span class="muted">· ${esc(ACCOUNT_KINDS[a.kind].split(" (")[0])}</span></div>
-        ${state.accountErrors[a.id] ? `<div class="err">${esc(state.accountErrors[a.id])}</div>`
-          : `<div class="${a.enabled ? "ok" : "muted"}">${a.enabled ? "Aktiv" : "Deaktiviert"}${a.kind === "telegramBot" && store.get(botNameKey(a.id), null) ? " · @" + esc(store.get(botNameKey(a.id), null)) : ""}</div>`}
-      </button>`).join("") : `<div class="field muted">Noch keine Konten</div>`;
+    const list = state.accounts.filter((a) => a.kind !== "phone");
+    $("#acc-list").innerHTML = list.map((a) => `
+      <button class="btn-row plain" data-edit="${esc(a.id)}">
+        <div>${esc(a.name)}</div>
+        ${state.accountErrors[a.id] && a.enabled ? `<div class="err">${esc(state.accountErrors[a.id])}</div>`
+          : `<div class="${a.enabled ? "ok" : "muted"}">${a.enabled ? "Aktiv" : "Ausgeschaltet"}${a.kind === "telegramBot" && store.get(botNameKey(a.id), null) ? " · @" + esc(store.get(botNameKey(a.id), null)) : ""}</div>`}
+      </button>`).join("")
+      + `<button class="btn-row line" data-add="telegramBot">${icon("plus")}<span>Telegram-Bot verbinden</span></button>
+         <button class="btn-row line" data-add="matrix">${icon("plus")}<span>Eigenen Server verbinden</span></button>`;
   };
   $("#btn-more").addEventListener("click", () => { ui.tab = "settings"; render(); });
-  $(".scroll", screen).addEventListener("click", (e) => {
-    const add = e.target.closest("[data-add]");
-    const edit = e.target.closest("[data-edit]");
-    if (add) {
-      const names = { matrix: "Alle Messenger (Matrix)", telegramBot: "Telegram Firmen-Bot", demo: "Demo" };
-      ui.editing = { id: uuid(), kind: add.dataset.add, name: names[add.dataset.add], serverURL: "", username: "", enabled: true, isNew: true };
-      renderAccountEditor();
-    } else if (edit) {
-      ui.editing = { ...state.accounts.find((a) => a.id === edit.dataset.edit), isNew: false };
-      renderAccountEditor();
-    }
+  $("#acc-list").addEventListener("click", (e) => {
+    const add = e.target.closest("[data-add]"), edit = e.target.closest("[data-edit]");
+    if (add) ui.editing = newAccount(add.dataset.add);
+    else if (edit) ui.editing = { ...state.accounts.find((a) => a.id === edit.dataset.edit), isNew: false };
+    else return;
+    renderAccountEditor();
   });
   view.update = fill;
   fill();
@@ -2886,54 +3004,65 @@ function renderAccounts() {
 
 function renderAccountEditor() {
   const a = ui.editing;
+  const link = !a.isNew && a.kind === "telegramBot" && botLink(a.id);
   const kindFields = {
     matrix: `
-      <div class="section-title">Matrix-Anmeldung</div>
+      <div class="section-title">Anmeldung</div>
       <div class="group">
-        <div class="field"><label>Homeserver</label><input id="f-server" placeholder="matrix.hsd-hamburg.de" autocapitalize="off" autocorrect="off" inputmode="url" value="${esc(a.serverURL)}"></div>
-        <div class="field"><label>Benutzer</label><input id="f-user" autocapitalize="off" autocorrect="off" value="${esc(a.username)}"></div>
-        <div class="field"><label>Passwort</label><input id="f-secret" type="password" placeholder="${a.isNew ? "Pflichtfeld" : "nur zum Ändern"}"></div>
+        <div class="field"><label for="f-server">Server</label><input id="f-server" placeholder="matrix.ihre-adresse.de" autocapitalize="off" autocorrect="off" inputmode="url" value="${esc(a.serverURL)}"></div>
+        <div class="field"><label for="f-user">Benutzer</label><input id="f-user" autocapitalize="off" autocorrect="off" value="${esc(a.username)}"></div>
+        <div class="field"><label for="f-secret">Passwort</label><input id="f-secret" type="password" placeholder="${a.isNew ? "Pflichtfeld" : "nur zum Ändern"}"></div>
       </div>
-      <div class="footer">Das Passwort wird nur einmal zur Anmeldung verwendet; danach speichert die App nur ein Geräte-Token.</div>
+      <div class="footer">Die drei Angaben zeigt das Installationsprogramm Ihres Servers am Ende an (Anleitung in der README). Das Passwort wird nur einmal zur Anmeldung verwendet.</div>
       ${a.isNew ? "" : `<div class="section-title">Messenger koppeln</div>
-      <div class="group">${BRIDGES.map((b, i) => `<button class="btn-row" data-bridge="${i}">${b.icon} ${esc(b.name)}</button>`).join("")}</div>
-      <div class="footer">Öffnet den Chat mit dem Kopplungs-Bot und startet die Anmeldung. <b>WhatsApp:</b> Sie erhalten einen 8-stelligen Code – in WhatsApp unter Einstellungen → Verknüpfte Geräte → Gerät hinzufügen → „Stattdessen mit Telefonnummer verknüpfen“ eingeben. <b>Signal:</b> QR-Code mit einem zweiten Gerät anzeigen und in Signal scannen. Danach erscheinen alle Chats automatisch im Posteingang.</div>`}`,
+      <div class="group">${BRIDGES.map((b, i) => `<button class="btn-row line" data-bridge="${i}">${channelDot(b.platform)}<span>${esc(b.name)}</span></button>`).join("")}</div>
+      <div class="footer"><b>WhatsApp:</b> Sie bekommen einen 8-stelligen Code. In WhatsApp: Einstellungen, Verknüpfte Geräte, Gerät hinzufügen, „Stattdessen mit Telefonnummer verknüpfen“. <b>Signal:</b> QR-Code auf einem zweiten Gerät anzeigen und in Signal scannen.</div>`}`,
     telegramBot: `
-      <div class="section-title">Telegram</div>
+      ${a.isNew ? `<div class="section-title">So geht es</div>
+      <div class="group"><ol class="how in-group">
+        <li>In Telegram den offiziellen <a href="https://t.me/BotFather" target="_blank" rel="noopener">BotFather</a> öffnen und <b>/newbot</b> schreiben.</li>
+        <li>Namen vergeben, z. B. „HSD Hamburg“, dann einen Benutzernamen, der auf <b>bot</b> endet.</li>
+        <li>Die Antwort von BotFather gedrückt halten, „Kopieren“ wählen und hier einsetzen.</li></ol></div>` : ""}
+      <div class="section-title">Zugang</div>
       <div class="group">
-        <div class="field"><label>Bot-Token</label><input id="f-secret" type="password" autocapitalize="off" placeholder="${a.isNew ? "von @BotFather" : "nur zum Ändern"}"></div>
+        <div class="field"><label for="f-secret">Bot-Token</label><input id="f-secret" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off" placeholder="${a.isNew ? "hier einsetzen" : "nur zum Ändern"}"></div>
+        ${a.isNew ? `<button class="btn-row line" id="btn-paste-token">${icon("paste")}<span>Aus Zwischenablage einsetzen</span></button>` : ""}
       </div>
-      <div class="footer">In Telegram <b>@BotFather</b> öffnen → /newbot → Namen vergeben → die ganze Antwort kopieren und hier einfügen (OS findet den Token selbst).<br><br><b>Wichtig:</b> Der Bot ist ein eigenes Firmen-Konto, nicht Ihr privates Telegram. Er sieht nur Nachrichten, die Kunden <i>an den Bot</i> schreiben – und Telegram erlaubt Bots nicht, jemanden zuerst anzuschreiben. Laden Sie Kontakte daher über ✏️ im Posteingang mit dem Bot-Link ein.</div>
-      ${!a.isNew && botLink(a.id) ? `<div class="section-title">Ihr Bot-Link für Kunden</div>
-      <div class="group"><button class="btn-row" id="btn-botlink">🔗 ${esc(botLink(a.id))} – kopieren</button></div>` : ""}`,
-    demo: `<div class="footer" style="padding-top:18px">Beispiel-Chats aus dem Baualltag zum Ausprobieren der KI-Funktionen.</div>`,
+      <div class="footer">Der Token ist wie ein Passwort. Er bleibt auf diesem Gerät, bitte niemandem schicken.</div>
+      ${link ? `<div class="section-title">Link für Ihre Kunden</div>
+      <div class="group"><button class="btn-row line" id="btn-botlink">${icon("share")}<span>${esc(link)}</span></button></div>` : ""}
+      <div class="section-title">Gut zu wissen</div>
+      <div class="footer flat">Der Bot ist ein Firmen-Konto, nicht Ihr privates Telegram. Der Kunde muss zuerst schreiben, das verlangt Telegram.<br><br>
+        Telegram hebt neue Nachrichten 24 Stunden auf. Öffnen Sie OS deshalb mindestens einmal am Tag, und verbinden Sie den Bot nur auf einem Gerät.</div>`,
   }[a.kind];
   screen.innerHTML = `
     <div class="header"><div class="header-row">
-      <button class="icon-btn" id="btn-cancel">Abbrechen</button>
-      <div class="title-block"><h2>${a.isNew ? "Konto hinzufügen" : "Konto bearbeiten"}</h2></div>
-      <button class="icon-btn" id="btn-save"><b>Sichern</b></button>
+      <button class="icon-btn text" id="btn-cancel">Abbrechen</button>
+      <div class="title-block"><h2>${a.isNew ? { matrix: "Eigener Server", telegramBot: "Telegram-Bot" }[a.kind] : esc(a.name)}</h2></div>
+      <button class="icon-btn text" id="btn-save"><b>${a.isNew ? "Verbinden" : "Sichern"}</b></button>
     </div></div>
     <div class="scroll form">
+      ${kindFields}
       <div class="section-title">Allgemein</div>
       <div class="group">
-        <div class="field"><label>Name</label><input id="f-name" value="${esc(a.name)}"></div>
-        <div class="field"><label>Aktiv</label><span style="flex:1"></span><input id="f-enabled" type="checkbox" ${a.enabled ? "checked" : ""}></div>
+        <div class="field"><label for="f-name">Name</label><input id="f-name" value="${esc(a.name)}"></div>
+        <div class="field"><label for="f-enabled">Aktiv</label><span class="spacer"></span><input id="f-enabled" type="checkbox" ${a.enabled ? "checked" : ""}></div>
+        ${a.isNew ? "" : `<button class="btn-row danger" id="btn-delete">Verbindung löschen</button>`}
       </div>
-      ${kindFields}
-      ${a.isNew ? "" : `<div class="section-title"></div><div class="group"><button class="btn-row danger" id="btn-delete">Konto löschen</button></div>`}
     </div>`;
   const val = (id) => $(id)?.value.trim() ?? "";
   $("#btn-cancel").addEventListener("click", () => { ui.editing = null; renderAccounts(); });
+  $("#btn-paste-token")?.addEventListener("click", () => pasteText("Bot-Token einsetzen", (t) => { $("#f-secret").value = cleanBotToken(t); }));
   $("#btn-botlink")?.addEventListener("click", async () => {
-    try { await navigator.clipboard.writeText(botLink(a.id)); toast("Link kopiert"); } catch { toast(botLink(a.id)); }
+    if (navigator.share) { try { await navigator.share({ text: inviteText("") }); return; } catch { return; } }
+    copyText(link); toast("Link kopiert");
   });
   screen.querySelectorAll("[data-bridge]").forEach((button) => button.addEventListener("click", async () => {
     const bridge = BRIDGES[+button.dataset.bridge];
     const account = state.accounts.find((x) => x.id === a.id);
     if (!account) return;
     button.disabled = true;
-    toast(`⏳ Verbinde mit ${bridge.name}-Bridge …`);
+    toast(`Verbinde mit ${bridge.name} …`);
     try {
       const entry = connectorFor(account);
       if (!entry.connected) { await entry.connector.connect(); entry.connected = true; }
@@ -2943,14 +3072,14 @@ function renderAccountEditor() {
       ui.tab = "inbox";
       render();
       if (state.conversations.some((c) => convID(c) === `${account.id}|${roomID}`)) openChat(`${account.id}|${roomID}`);
-      toast(`${bridge.name}: Anweisungen des Bots im Chat folgen.`);
+      toast(`${bridge.name}: Anweisungen im Chat folgen.`);
     } catch (error) {
       button.disabled = false;
       toast(`${bridge.name}: ${error.message}`);
     }
   }));
   $("#btn-delete")?.addEventListener("click", () => {
-    if (!confirm("Konto und alle zugehörigen Chats von diesem Gerät entfernen?")) return;
+    if (!confirm("Verbindung und alle zugehörigen Chats von diesem Gerät entfernen?")) return;
     state.accounts = state.accounts.filter((x) => x.id !== a.id);
     state.conversations = state.conversations.filter((c) => c.accountID !== a.id);
     store.set(secretKey(a.id), null); store.set(tokenKey(a.id), null);
@@ -2963,10 +3092,11 @@ function renderAccountEditor() {
     const secret = a.kind === "telegramBot" ? cleanBotToken(val("#f-secret")) : val("#f-secret");
     const updated = { id: a.id, kind: a.kind, name: val("#f-name") || ACCOUNT_KINDS[a.kind],
       serverURL: val("#f-server"), username: val("#f-user"), enabled: $("#f-enabled").checked };
-    if (a.kind === "matrix" && (!updated.serverURL || !updated.username)) return toast("Homeserver und Benutzer angeben.");
+    if (a.kind === "matrix" && (!updated.serverURL || !updated.username)) return toast("Bitte Server und Benutzer eintippen.");
     // A stored device token belongs to one homeserver and user; changing either needs a fresh login.
     const loginChanged = a.kind === "matrix" && (updated.serverURL !== a.serverURL || updated.username !== a.username);
-    if (a.kind !== "demo" && (a.isNew || loginChanged) && !secret) return toast(a.kind === "matrix" ? "Passwort angeben." : "Bot-Token angeben.");
+    if ((a.isNew || loginChanged) && !secret) return toast(a.kind === "matrix" ? "Bitte das Passwort eintippen." : "Bitte den Bot-Token einsetzen.");
+    if (a.kind === "telegramBot" && secret && !/^\d{5,}:[\w-]{30,}$/.test(secret)) return toast("Das ist kein Bot-Token. Er sieht so aus: 123456789:AAF… und steht in der Antwort von BotFather.");
     if (secret) {
       store.set(secretKey(a.id), secret);
       store.set(tokenKey(a.id), null);
@@ -2975,24 +3105,23 @@ function renderAccountEditor() {
     const i = state.accounts.findIndex((x) => x.id === a.id);
     if (i >= 0) state.accounts[i] = updated; else state.accounts.push(updated);
     resetConnection(a.id);
+    delete state.accountErrors[a.id];
     save();
     ui.editing = null;
     renderAccounts();
-    if (a.kind === "telegramBot" && updated.enabled) {
-      // Test right away so a wrong token shows up now, not silently in the background.
-      toast("⏳ Prüfe Telegram-Bot …");
-      const entry = connectorFor(updated);
-      try {
-        const me = await entry.connector.connect();
-        entry.connected = true;
-        delete state.accountErrors[a.id];
-        toast(`✓ Verbunden mit @${me.username}`);
-      } catch (error) {
-        state.accountErrors[a.id] = error.message;
-        toast(error.message);
-      }
-      refresh();
+    if (!updated.enabled) return;
+    // Test right away, so a typing mistake shows up now and not silently in the background.
+    toast("Verbindung wird geprüft …");
+    const entry = connectorFor(updated);
+    try {
+      const me = await entry.connector.connect();
+      entry.connected = true;
+      toast(a.kind === "telegramBot" ? `Verbunden mit @${me.username}` : "Verbunden");
+    } catch (error) {
+      state.accountErrors[a.id] = error.message;
+      toast(error.message);
     }
+    view.update();
     refresh();
   });
   view.update = () => {};
@@ -3002,125 +3131,135 @@ function renderAccountEditor() {
 
 function renderSettings() {
   const p = state.profile;
-  const hasKey = !!store.get("anthropicKey", null);
+  const key = hasKey();
   const opts = (map, current) => Object.entries(map).map(([k, v]) => `<option value="${k}" ${current === k ? "selected" : ""}>${esc(v)}</option>`).join("");
+  const problems = Object.keys(state.accountErrors).length;
+  const input = (name, label, attrs = "") => `<div class="field"><label for="p-${name}">${label}</label><input id="p-${name}" data-p="${name}" value="${esc(p[name])}" ${attrs}></div>`;
+  const section = (id, name, title, body, open = false) => `<details class="set" data-set="${id}" ${open || ui.openSet === id ? "open" : ""}><summary>${icon(name)}<span>${title}</span></summary><div class="set-body">${body}</div></details>`;
   screen.innerHTML = `
-    <div class="header"><h1>Mehr</h1></div>
+    <div class="header"><div class="header-row"><h1>Mehr</h1></div></div>
     <div class="scroll form">
-      <div class="section-title">Messenger</div>
+      <div class="profile-card">${contactAvatar({ name: p.ownerName })}<div><b>${esc(p.ownerName)}</b><div class="muted">${esc(p.role)} · ${esc(p.company)}</div></div></div>
       <div class="group">
-        <button class="btn-row" id="go-accounts">👤 Konten &amp; Messenger verbinden${Object.keys(state.accountErrors).length ? ` <span class="err">· ${Object.keys(state.accountErrors).length} Problem(e)</span>` : ""}</button>
+        <button class="btn-row line" id="go-accounts">${icon("link")}<span>Messenger verbinden</span>${problems ? `<small class="err">Problem</small>` : ""}</button>
+        <a class="btn-row line" href="${SUBSCRIPTION_ASSISTANT}" target="_blank" rel="noopener">${icon("sparkles")}<span>KI-Assistent öffnen</span><small>Claude-Abo</small></a>
+        ${isIOS && !isStandalone ? `<button class="btn-row line" id="btn-install">${icon("import")}<span>Auf den Home-Bildschirm legen</span></button>` : ""}
       </div>
-      <div class="section-title">KI über Ihr Claude-Abo</div>
-      <div class="group">
-        <a class="btn-row" href="${SUBSCRIPTION_ASSISTANT}" target="_blank" rel="noopener" style="text-decoration:none">✨ OS KI-Assistent öffnen (kein Schlüssel nötig)</a>
+      <div class="group gap">
+        ${section("profile", "users", "Meine Angaben", `
+          ${input("ownerName", "Name")}${input("role", "Funktion")}${input("company", "Firma")}${input("address", "Adresse")}${input("phone", "Telefon", `inputmode="tel"`)}
+          <div class="field column"><label for="p-extra">Wissen für die KI</label><textarea id="p-extra" data-p="extraContext">${esc(p.extraContext)}</textarea></div>
+          <p class="muted pad">Diese Angaben stehen in Einladungen und helfen der KI, z. B. laufende Baustellen oder Urlaubszeiten.</p>`)}
+        ${section("style", "edit", "Antwortstil und Textbausteine", `
+          <div class="field"><label for="p-tone">Tonfall</label><select id="p-tone" data-p="defaultTone">${opts(TONES, p.defaultTone)}</select></div>
+          <div class="field"><label for="p-lang">Sprache</label><select id="p-lang" data-p="replyLanguage">${opts(LANGUAGES, p.replyLanguage)}</select></div>
+          <div class="field column"><label for="f-templates">Textbausteine</label><textarea id="f-templates" class="tall">${esc(state.templates.map((t) => t.title + " | " + t.text).join("\n"))}</textarea></div>
+          <p class="muted pad">Eine Zeile je Baustein: Titel | Text. Platzhalter in [Klammern] vor dem Senden ersetzen.</p>
+          <div class="field column"><label for="p-sig">E-Mail-Signatur</label><textarea id="p-sig" data-p="signature">${esc(p.signature)}</textarea></div>`)}
+        ${section("voice", "speaker", "Sprache und Vorlesen", `
+          <div class="field"><label for="f-speech-lang">Sprache</label><select id="f-speech-lang">${opts(SPEECH_LANGS, voiceSettings().lang)}</select></div>
+          <div class="field"><label for="f-speech-rate">Tempo</label><select id="f-speech-rate">${opts(SPEECH_RATES, String(voiceSettings().rate))}</select></div>
+          <button class="btn-row" id="btn-voice-test">Stimme testen</button>
+          <p class="muted pad">Bessere Stimmen laden: iPhone-Einstellungen, Bedienungshilfen, Gesprochene Inhalte, Stimmen.</p>`)}
+        ${section("calls", "video", "Videoanrufe", `
+          <div class="field"><label for="f-call-server">Server</label><select id="f-call-server">${opts(CALL_SERVERS, callSettings().choice)}</select></div>
+          <div class="field" id="f-call-custom-row" ${callSettings().choice === "custom" ? "" : "hidden"}><label for="f-call-custom">Adresse</label><input id="f-call-custom" placeholder="video.ihre-adresse.de" autocapitalize="off" autocorrect="off" value="${esc(store.get("callServerCustom", ""))}"></div>
+          <p class="muted pad">Videoanrufe laufen über Jitsi Meet im Browser, verschlüsselt und ohne App. Der voreingestellte Server steht in Deutschland und ist kostenlos.</p>`)}
+        ${section("data", "archive", "Daten sichern und löschen", `
+          <button class="btn-row" id="btn-backup">Sicherung erstellen</button>
+          <button class="btn-row" id="btn-restore">Sicherung einspielen</button>
+          <button class="btn-row danger" id="btn-reset">Alle Chats auf diesem Gerät löschen</button>
+          <p class="muted pad">Alles bleibt nur auf diesem iPhone. Die Sicherung enthält Kontakte, Chats, Anrufe und Aufgaben, aber keine Passwörter und keine Fotos. Damit ziehen Sie auch von Safari auf die App am Home-Bildschirm um.</p>`)}
+        ${section("api", "wand", "KI vollautomatisch (Entwicklerkonto)", `
+          ${key ? `<div class="field"><label>Schlüssel</label><span class="spacer"></span><span class="ok">hinterlegt</span></div><button class="btn-row danger" id="btn-delkey">Schlüssel entfernen</button>`
+            : `<div class="field"><label for="f-key">Schlüssel</label><input id="f-key" type="password" placeholder="sk-ant-…" autocapitalize="off" autocorrect="off"></div><button class="btn-row" id="btn-savekey">Schlüssel speichern</button>`}
+          <div class="field"><label for="f-model">Modell</label><select id="f-model">${opts(MODELS, state.model)}</select></div>
+          <div class="field"><label for="f-triage">Dringendes erkennen</label><span class="spacer"></span><input id="f-triage" type="checkbox" ${state.autoTriage ? "checked" : ""}></div>
+          <p class="muted pad">Nicht nötig: Mit Ihrem Claude-Abo läuft die KI über den KI-Assistenten. Nur mit einem eigenen Anthropic-Entwicklerkonto (kostet extra) erscheinen Vorschläge automatisch im Chat.</p>`, key)}
       </div>
-      <div class="footer">Im Chat ✨ „KI über Claude-Abo“ tippen: Der Chat wird kopiert und der Assistent geöffnet. Nutzung zählt auf Ihr Claude-Abo.</div>
-
-      <details class="advanced"${hasKey ? " open" : ""}>
-      <summary class="section-title">Erweitert: vollautomatische KI (nur mit eigenem Anthropic-Konto)</summary>
-      <div class="group">
-        ${hasKey
-          ? `<div class="field"><label>API-Schlüssel</label><span style="flex:1;text-align:right" class="ok">hinterlegt ✓</span></div>
-             <button class="btn-row danger" id="btn-delkey">Schlüssel entfernen</button>`
-          : `<div class="field"><label>API-Schlüssel</label><input id="f-key" type="password" placeholder="sk-ant-…" autocapitalize="off" autocorrect="off"></div>
-             <button class="btn-row" id="btn-savekey">Schlüssel speichern</button>`}
-        <div class="field"><label>Modell</label><select id="f-model">${opts(MODELS, state.model)}</select></div>
-        <div class="field"><label>Auto-Priorität</label><span style="flex:1"></span><input id="f-triage" type="checkbox" ${state.autoTriage ? "checked" : ""}></div>
-      </div>
-      <div class="footer">Nicht nötig mit Claude-Abo. Nur wer zusätzlich ein Anthropic-Entwicklerkonto (console.anthropic.com) hat, kann hier einen Schlüssel eintragen – dann laufen Vorschläge, Tagesbriefing und Priorisierung automatisch.</div>
-      </details>
-
-      <div class="section-title">Videoanrufe</div>
-      <div class="group">
-        <div class="field"><label>Server</label><select id="f-call-server">${opts(CALL_SERVERS, callSettings().choice)}</select></div>
-        <div class="field" id="f-call-custom-row" ${callSettings().choice === "custom" ? "" : "hidden"}><label>Adresse</label><input id="f-call-custom" placeholder="video.hsd-hamburg.de" autocapitalize="off" value="${esc(store.get("callServerCustom", ""))}"></div>
-        <div class="field"><label>Qualität</label><select id="f-call-quality">${opts(CALL_QUALITY, String(callSettings().quality))}</select></div>
-      </div>
-      <div class="footer">Videoanrufe laufen über Jitsi Meet (WebRTC, verschlüsselt). Bei zwei Personen direkt von Gerät zu Gerät; die Qualität passt sich automatisch an die Verbindung an. Für den Firmeneinsatz empfohlen: eigener Jitsi-Server (z. B. auf dem Matrix-Server, siehe README).</div>
-
-      <div class="section-title">Sprache &amp; Vorlesen</div>
-      <div class="group">
-        <div class="field"><label>Sprache</label><select id="f-speech-lang">${opts(SPEECH_LANGS, voiceSettings().lang)}</select></div>
-        <div class="field"><label>Vorlesetempo</label><select id="f-speech-rate">${opts(SPEECH_RATES, String(voiceSettings().rate))}</select></div>
-        <button class="btn-row" id="btn-voice-test">🔊 Stimme testen</button>
-      </div>
-      <div class="footer">Gilt für die Spracheingabe 🎤 und das Vorlesen 🔊. Ukrainische und russische Nachrichten werden automatisch mit passender Stimme gelesen. Bessere Stimmen: iPhone-Einstellungen → Bedienungshilfen → Gesprochene Inhalte → Stimmen (z. B. „Anna (Erweitert)“ laden).</div>
-
-      <div class="section-title">Antwortstil</div>
-      <div class="group">
-        <div class="field"><label>Tonfall</label><select data-p="defaultTone">${opts(TONES, p.defaultTone)}</select></div>
-        <div class="field"><label>Sprache</label><select data-p="replyLanguage">${opts(LANGUAGES, p.replyLanguage)}</select></div>
-      </div>
-
-      <div class="section-title">Absender</div>
-      <div class="group">
-        <div class="field"><label>Name</label><input data-p="ownerName" value="${esc(p.ownerName)}"></div>
-        <div class="field"><label>Funktion</label><input data-p="role" value="${esc(p.role)}"></div>
-        <div class="field"><label>Firma</label><input data-p="company" value="${esc(p.company)}"></div>
-        <div class="field"><label>Adresse</label><input data-p="address" value="${esc(p.address)}"></div>
-        <div class="field"><label>Telefon</label><input data-p="phone" inputmode="tel" value="${esc(p.phone)}"></div>
-      </div>
-
-      <div class="section-title">E-Mail-Signatur</div>
-      <div class="group"><div class="field"><textarea data-p="signature">${esc(p.signature)}</textarea></div></div>
-
-      <div class="section-title">Wissen für die KI</div>
-      <div class="group"><div class="field"><textarea data-p="extraContext">${esc(p.extraContext)}</textarea></div></div>
-      <div class="footer">Z. B. laufende Baustellen, Urlaubszeiten, Standardantworten. Wird bei jedem Vorschlag berücksichtigt.</div>
-
-      <div class="section-title">Textbausteine</div>
-      <div class="group"><div class="field"><textarea id="f-templates" style="min-height:150px">${esc(state.templates.map((t) => t.title + " | " + t.text).join("\n"))}</textarea></div></div>
-      <div class="footer">Eine Zeile pro Baustein: <i>Titel | Text</i>. Platzhalter in [eckigen Klammern] vor dem Senden ersetzen.</div>
-
-      <div class="section-title">Daten</div>
-      <div class="group"><button class="btn-row danger" id="btn-reset">Alle Chats auf diesem Gerät löschen</button></div>
-      <div class="footer">OS · Version ${APP_VERSION} · HSD Hamburg GmbH · Merckmannstraße 30 · 20539 Hamburg</div>
+      <div class="footer center">OS ${APP_VERSION} · ${esc(p.company)}</div>
     </div>`;
-  $("#go-accounts").addEventListener("click", () => { ui.tab = "accounts"; render(); });
-  screen.querySelectorAll("[data-p]").forEach((el) => el.addEventListener("input", () => {
-    state.profile[el.dataset.p] = el.value;
-    save();
-  }));
-  $("#f-templates").addEventListener("input", (e) => {
+  const on = (sel, type, fn) => $(sel)?.addEventListener(type, fn);
+  screen.querySelectorAll("details[data-set]").forEach((d) => d.addEventListener("toggle", () => { if (d.open) ui.openSet = d.dataset.set; else if (ui.openSet === d.dataset.set) ui.openSet = null; }));
+  on("#go-accounts", "click", () => { ui.tab = "accounts"; render(); });
+  on("#btn-install", "click", installSheet);
+  screen.querySelectorAll("[data-p]").forEach((el) => el.addEventListener("input", () => { state.profile[el.dataset.p] = el.value; save(); }));
+  on("#f-templates", "input", (e) => {
     state.templates = e.target.value.split("\n").map((line) => {
       const i = line.indexOf("|");
       return i < 0 ? null : { title: line.slice(0, i).trim(), text: line.slice(i + 1).trim() };
     }).filter((t) => t && t.title && t.text);
     save();
   });
-  $("#f-model").addEventListener("change", (e) => { state.model = e.target.value; store.set("model", state.model); });
-  $("#f-call-server").addEventListener("change", (e) => {
-    store.set("callServer", e.target.value);
-    $("#f-call-custom-row").hidden = e.target.value !== "custom";
-  });
-  $("#f-call-custom").addEventListener("input", (e) => store.set("callServerCustom", e.target.value.trim()));
-  $("#f-call-quality").addEventListener("change", (e) => store.set("callQuality", e.target.value));
-  $("#f-speech-lang").addEventListener("change", (e) => store.set("speechLang", e.target.value));
-  $("#f-speech-rate").addEventListener("change", (e) => store.set("speechRate", e.target.value));
-  $("#btn-voice-test").addEventListener("click", () => reader.speak([{
+  on("#f-call-server", "change", (e) => { store.set("callServer", e.target.value); $("#f-call-custom-row").hidden = e.target.value !== "custom"; });
+  on("#f-call-custom", "input", (e) => store.set("callServerCustom", e.target.value.trim()));
+  on("#f-speech-lang", "change", (e) => store.set("speechLang", e.target.value));
+  on("#f-speech-rate", "change", (e) => store.set("speechRate", e.target.value));
+  on("#btn-voice-test", "click", () => reader.speak([{
     text: { "uk-UA": "Доброго дня! Це голос для читання повідомлень.", "ru-RU": "Добрый день! Это голос для чтения сообщений.",
       "pl-PL": "Dzień dobry! To jest głos do czytania wiadomości.", "en-US": "Hello! This is the voice that reads your messages." }[voiceSettings().lang]
       || `Guten Tag, ${state.profile.ownerName.split(" ")[0]}! So klingt das Vorlesen Ihrer Nachrichten.`,
     lang: voiceSettings().lang,
   }]));
-  $("#f-triage").addEventListener("change", (e) => { state.autoTriage = e.target.checked; store.set("autoTriage", state.autoTriage); });
-  $("#btn-savekey")?.addEventListener("click", () => {
-    const key = $("#f-key").value.trim();
-    if (!key) return;
-    store.set("anthropicKey", key);
-    toast("API-Schlüssel gespeichert");
-    renderSettings();
-  });
-  $("#btn-delkey")?.addEventListener("click", () => { store.set("anthropicKey", null); renderSettings(); });
-  $("#btn-reset").addEventListener("click", () => {
-    if (!confirm("Alle gespeicherten Chats löschen? Konten und Einstellungen bleiben erhalten.")) return;
+  on("#btn-backup", "click", createBackup);
+  on("#btn-restore", "click", restoreBackup);
+  on("#btn-reset", "click", () => {
+    if (!confirm("Alle gespeicherten Chats löschen? Kontakte, Verbindungen und Einstellungen bleiben.")) return;
     state.conversations = [];
     for (const a of state.accounts) { store.set("matrix.since." + a.id, null); resetConnection(a.id); }
     save();
+    updateBadge();
     toast("Chats gelöscht");
   });
+  on("#f-model", "change", (e) => { state.model = e.target.value; store.set("model", state.model); });
+  on("#f-triage", "change", (e) => { state.autoTriage = e.target.checked; store.set("autoTriage", state.autoTriage); });
+  on("#btn-savekey", "click", () => {
+    const value = $("#f-key").value.trim();
+    if (!value) return toast("Bitte den Schlüssel einsetzen.");
+    store.set("anthropicKey", value);
+    toast("Schlüssel gespeichert");
+    renderSettings();
+  });
+  on("#btn-delkey", "click", () => { store.set("anthropicKey", null); renderSettings(); });
   view.update = () => {};
+}
+
+// --- Backup ------------------------------------------------------------------
+
+const BACKUP_KEYS = ["conversations", "deletedChats", "contacts", "calls", "tasks", "templates", "briefing", "profile"];
+
+function createBackup() {
+  const data = Object.fromEntries(BACKUP_KEYS.map((k) => [k, state[k]]));
+  // Accounts without their secrets: tokens and passwords never leave the device.
+  data.accounts = state.accounts.map(({ id, kind, name, serverURL, username, enabled }) => ({ id, kind, name, serverURL, username, enabled }));
+  const d = new Date();
+  const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  shareFile(`OS-Sicherung ${day}.json`, JSON.stringify({ app: "OS", format: 1, created: Date.now(), data }), "application/json");
+}
+
+function restoreBackup() {
+  pickFile(".json,application/json", async ([file]) => {
+    let backup;
+    try { backup = JSON.parse(await file.text()); } catch { /* handled below */ }
+    const data = backup?.app === "OS" && backup.data;
+    const lists = ["conversations", "contacts", "calls", "tasks", "templates", "accounts"];
+    if (!data || !lists.every((k) => Array.isArray(data[k])) || !data.conversations.every((c) => c?.accountID && c.remoteID && Array.isArray(c.messages))) {
+      return toast("Das ist keine Sicherung von OS.");
+    }
+    if (!confirm(`Sicherung vom ${new Date(backup.created).toLocaleDateString("de-DE")} einspielen? Die jetzigen Daten in OS werden ersetzt.`)) return;
+    for (const k of [...BACKUP_KEYS, "accounts"]) if (data[k] !== undefined) state[k] = data[k];
+    state.profile = { ...DEFAULT_PROFILE, ...state.profile };
+    prepareState();
+    connectors.clear();
+    state.accountErrors = {};
+    sortConversations();
+    save();
+    store.set("calls", state.calls);
+    ui.tab = "inbox";
+    render();
+    toast(`${state.contacts.length} Kontakte und ${state.conversations.length} Chats eingespielt`);
+    refresh();
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -3129,19 +3268,19 @@ function renderSettings() {
 
 function render() {
   const tab = ui.tab === "accounts" ? "settings" : ui.tab;
-  document.querySelectorAll("#tabbar button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll("#tabbar button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === tab);
+    if (b.dataset.tab === tab) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+  });
   closeSheet();
-  if (ui.tab === "inbox") renderInbox();
-  if (ui.tab === "today") renderToday();
-  if (ui.tab === "contacts") renderContacts();
-  if (ui.tab === "calls") renderCalls();
-  if (ui.tab === "tasks") renderTasks();
-  if (ui.tab === "accounts") renderAccounts();
-  if (ui.tab === "settings") renderSettings();
+  ({ inbox: renderInbox, contacts: renderContacts, calls: renderCalls, tasks: renderTasks, accounts: renderAccounts, settings: renderSettings })[ui.tab]();
   updateBadge();
 }
+// After a change that can happen in a list as well as inside an open chat.
+const rerender = () => { if (ui.chatID) { closeSheet(); renderChat(); } else render(); };
 
 $("#speak-stop").addEventListener("click", () => reader.stop());
+$("#toast").addEventListener("click", (e) => { e.currentTarget.hidden = true; });
 
 $("#tabbar").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-tab]");
@@ -3160,18 +3299,32 @@ function startPolling() {
   pollTimer = setInterval(refresh, 20000);
 }
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") startPolling(); else clearInterval(pollTimer);
+  if (document.visibilityState === "visible") startPolling(); else { clearInterval(pollTimer); save(); }
 });
+
+// The iPhone keyboard covers the page instead of shrinking it: follow the visible area.
+const viewport = window.visualViewport;
+function fitViewport() {
+  if (viewport.scale > 1.05) return;
+  const box = $("#messages");
+  const atBottom = box && box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  const root = document.documentElement;
+  const keyboard = root.clientHeight - viewport.height > 120;
+  document.body.classList.toggle("kb", keyboard);
+  root.style.setProperty("--app-h", keyboard ? viewport.height + "px" : "100%");
+  root.style.setProperty("--app-top", keyboard ? viewport.offsetTop + "px" : "0px");
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+if (viewport) { viewport.addEventListener("resize", fitViewport); viewport.addEventListener("scroll", fitViewport); }
 
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("sw.js").catch(() => {});
 }
+navigator.storage?.persist?.().catch(() => {}); // asks the system not to clear the data
 
 // ---------------------------------------------------------------------------
 // Updates: compare with version.json (never cached) and offer a one-tap reload
 // ---------------------------------------------------------------------------
-
-const APP_VERSION = "2026.09.29-2";
 
 async function checkForUpdate() {
   try {
@@ -3180,7 +3333,7 @@ async function checkForUpdate() {
     if (version && version !== APP_VERSION && !$("#update-banner")) {
       const bar = document.createElement("button");
       bar.id = "update-banner";
-      bar.textContent = "⬆️ Neue Version von OS – tippen zum Aktualisieren";
+      bar.textContent = "Neue Version von OS – hier tippen";
       bar.addEventListener("click", updateNow);
       document.body.appendChild(bar);
     }
@@ -3198,44 +3351,51 @@ async function updateNow() {
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") checkForUpdate(); });
 setTimeout(checkForUpdate, 1500);
 
-const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
-const isStandalone = window.navigator.standalone === true || window.matchMedia("(display-mode: standalone)").matches;
+// ---------------------------------------------------------------------------
+// First start
+// ---------------------------------------------------------------------------
+
+const INSTALL_STEPS = `<ol class="how">
+  <li>In Safari auf ${icon("share", "inline")} <b>Teilen</b> tippen. Bei neueren iPhones steckt es hinter den drei Punkten.</li>
+  <li><b>Zum Home-Bildschirm</b> wählen und <b>Hinzufügen</b> tippen.</li>
+  <li>OS ab jetzt über das rote Symbol öffnen.</li></ol>`;
+
+function installSheet() {
+  openSheet("Auf den Home-Bildschirm", `${INSTALL_STEPS}
+    <p class="muted">Safari und die App am Home-Bildschirm haben getrennte Speicher. Haben Sie hier schon Kontakte angelegt? Dann unter „Mehr“, „Daten sichern“ eine Sicherung erstellen und in der App einspielen.</p>`);
+}
 
 function showOnboarding() {
   const steps = [
-    { icon: "OS", title: "Willkommen bei OS", text: "Alle Messenger in einem Posteingang – WhatsApp, Telegram, Signal, Instagram, SMS und mehr. Die KI schreibt Antwortvorschläge, erkennt Dringendes und macht aus Chats Aufgaben und Termine. Gesendet wird nur, wenn Sie tippen." },
-    { icon: "✨", title: "KI über Ihr Claude-Abo", text: "Die KI läuft über Ihr Claude-Abo – nichts einzurichten. Im Chat auf ✨ „KI über Claude-Abo“ tippen: OS kopiert den Chat und öffnet den OS KI-Assistenten. Dort „Einfügen“ tippen und die Antwort zurückkopieren." },
-    { icon: "💬", title: "Messenger verbinden", text: "Zum Ausprobieren sind Beispiel-Chats aktiv. Unter „Konten“ verbinden Sie einen Telegram-Firmen-Bot oder Ihren Matrix-Server mit WhatsApp-, Signal- und Instagram-Bridges." },
+    { icon: "OS", title: "Willkommen bei OS", html: `<p>Alle Kontakte, Nachrichten, Anrufe und Aufgaben der Firma an einem Ort.</p>` },
+    { icon: icon("chat", "xl"), title: "Schreiben über alle Messenger", html: `<p>Kontakt wählen, Text schreiben oder von der KI schreiben lassen. OS öffnet WhatsApp, SMS, Telegram, Signal oder E-Mail mit dem fertigen Text. Dort tippen Sie nur noch auf „Senden“.</p>` },
+    ...(isIOS && !isStandalone ? [{ icon: icon("import", "xl"), title: "Als App aufs iPhone", html: INSTALL_STEPS }] : []),
   ];
-  if (isIOS && !isStandalone) steps.push({ icon: "📲", title: "Auf den Home-Bildschirm", text: "Unten in Safari auf Teilen □↑ tippen und „Zum Home-Bildschirm“ wählen. Dann startet OS wie eine App im Vollbild und zeigt ungelesene Nachrichten am Symbol." });
   let i = 0;
   const el = document.createElement("div");
   el.id = "onboarding";
+  const finish = () => { store.set("onboarded", INTRO_VERSION); el.remove(); };
   const draw = () => {
-    const s = steps[i];
+    const s = steps[i], last = i === steps.length - 1;
     el.innerHTML = `<div class="ob-card">
       <div class="ob-icon ${s.icon === "OS" ? "brand" : ""}">${s.icon}</div>
-      <h2>${esc(s.title)}</h2><p>${esc(s.text)}</p>
+      <h2>${esc(s.title)}</h2>${s.html}
       <div class="ob-dots">${steps.map((_, j) => `<span class="${j === i ? "on" : ""}"></span>`).join("")}</div>
-      <button class="primary" id="ob-next">${i < steps.length - 1 ? "Weiter" : "Los geht's"}</button>
-      ${i < steps.length - 1 ? `<button class="icon-btn" id="ob-skip">Überspringen</button>` : ""}
+      <button class="primary" id="ob-next">${last ? "OS starten" : "Weiter"}</button>
     </div>`;
-    $("#ob-next", el).addEventListener("click", () => {
-      if (++i < steps.length) draw(); else finish();
-    });
-    $("#ob-skip", el)?.addEventListener("click", finish);
-  };
-  const finish = () => {
-    store.set("onboarded", true);
-    el.remove();
-    render();
-    if (store.get("anthropicKey", null)) triage();
+    $("#ob-next", el).addEventListener("click", () => { if (last) finish(); else { i++; draw(); } });
   };
   draw();
   document.body.appendChild(el);
 }
 
 sortConversations();
+save();
 render();
 startPolling();
-if (!store.get("onboarded", false)) showOnboarding();
+if (store.get("onboarded", 0) !== INTRO_VERSION) showOnboarding();
+else {
+  // iOS unloads the app while WhatsApp or Claude is in front: return to the chat that was open.
+  const last = store.get("lastChat", null);
+  if (last && Date.now() - last.at < 30 * 60000 && state.conversations.some((c) => convID(c) === last.id)) openChat(last.id);
+}
