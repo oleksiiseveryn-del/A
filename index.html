@@ -813,6 +813,29 @@
       <span class="cad-koordinaten" id="cadKoordinaten">0,000 / 0,000</span>
     </div>
     <div class="cad-ofangliste" id="cadOfangListe" hidden></div>
+    <div class="cad-statusleiste cad-annoleiste">
+      <span class="cad-gruppe">BESCHRIFTUNG</span>
+      <label class="cad-feld" title="Texthöhe in Metern – bei 1:50 sind 0,25 m fünf Millimeter auf dem Blatt">Texthöhe [m]
+        <input type="number" id="annoTexthoehe" step="0.05" min="0.02" value="0.25"></label>
+      <label class="cad-feld" title="Einheit der Maßzahl">Einheit
+        <select id="annoEinheit">
+          <option value="m" selected>m</option><option value="cm">cm</option>
+          <option value="mm">mm</option>
+        </select></label>
+      <label class="cad-feld" title="Nachkommastellen der Maßzahl">Stellen
+        <input type="number" id="annoNachkomma" step="1" min="0" max="4" value="2"></label>
+      <label class="cad-feld" title="Einheit hinter der Maßzahl zeigen">Einheit zeigen
+        <select id="annoEinheitZeigen">
+          <option value="nein" selected>nein</option><option value="ja">ja</option>
+        </select></label>
+      <label class="cad-feld" title="Begrenzung der Maßlinie: im Bauwesen der Schrägstrich, im Maschinenbau der Pfeil">Begrenzer
+        <select id="annoBegrenzer">
+          <option value="schraeg" selected>Schrägstrich</option>
+          <option value="pfeil">Pfeil</option>
+        </select></label>
+      <button class="cad-schalter klein" id="annoHilfe"
+              title="Befehle der Beschriftung zeigen">BM · BMK · BMW · T · HL · HK</button>
+    </div>
     <div class="cad-befehlszeile">
       <span class="cad-prompt" id="cadPrompt">Befehl:</span>
       <input type="text" id="cadEingabe" autocomplete="off" spellcheck="false"
@@ -3121,6 +3144,7 @@
   <script src="js/vscriptview.js"></script>
   <script src="js/cad.js"></script>
   <script src="js/cadview.js"></script>
+  <script src="js/annotate.js"></script>
 <script src="js/profile-geometry.js"></script>
 <script src="js/calculator.js"></script>
 <script src="js/truss-solver.js"></script>

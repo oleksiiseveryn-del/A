@@ -13,7 +13,7 @@
  * alles in der Datei enthalten.
  */
 
-const VERSION = "hsd-konverter-v15";
+const VERSION = "hsd-konverter-v16";
 
 const DATEIEN = [
   "./",
@@ -55,6 +55,7 @@ const DATEIEN = [
   "./js/vscriptview.js",
   "./js/cad.js",
   "./js/cadview.js",
+  "./js/annotate.js",
   "./js/profile-geometry.js",
   "./js/calculator.js",
   "./js/truss-solver.js",

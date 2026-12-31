@@ -41,7 +41,7 @@ schieben; Bedienelemente sind mindestens 44 pt hoch und Eingabefelder mindestens
 | Projektdatei | JSON mit dem vollständigen Modell |
 | Aufmaß und Bautagebuch | CSV sowie Aufmaßblatt und Tagesbericht als SVG im Blatt A4 quer |
 | Koordinationsmodell | IFC4 nach ISO 16739 (OpenBIM) mit Eigenschaftssätzen; Kollisionsbefunde als CSV |
-| Zeichnung für CAD | DXF R12 (AC1009) als Grundriss oder räumliches Modell, in Metern oder Millimetern, Ebenen nach Bauteilart |
+| Zeichnung für CAD | DXF R12 (AC1009) als Grundriss oder räumliches Modell, in Metern oder Millimetern, Ebenen nach Bauteilart, mit Bemaßung und Beschriftung |
 | Bestandsaufnahme | Wände aus der Punktwolke als CSV mit Modell- und Scankoordinaten |
 | Tiefbau | Lageplan, Höhenplan mit Massenlinie und Querprofilblätter als SVG; Massen und Kostenschätzung als CSV |
 | Anschlüsse | Anschlussblatt mit Skizze und Nachweisprotokoll als SVG; Einzelnachweise als CSV |
@@ -106,6 +106,7 @@ js/
   vscriptview.js          Zeichenfläche des Graphen und Vorschau der Geometrie
   cad.js                  CAD-Kern: Objektfang, Spuren, Eingabe, Befehle, Ändern
   cadview.js              Fangmarken, Spuren, Fadenkreuz und Auswahlrahmen am Bildschirm
+  annotate.js             Bemaßung und Text nach DIN 406-11
 python/                   Bewehrung und Herstellungsunterlagen (46 Prüfungen)
 desktop/                  Windows-Anwendung (Electron) – siehe desktop/README.md
 tools/
@@ -211,6 +212,53 @@ Tragwerk auseinander. Der Zielpunkt lässt sich wie überall eintippen
 (`@0;-3`, `@5<45`), es gelten Objektfang, Ortho und Polarspur, und die
 Vorschau zeigt vor dem Festschreiben, was herauskommt.
 
+### Bemaßung und Text
+
+Maße, Texte und Hinweislinien sind **Zeichenobjekte**: sie gehören zum Projekt,
+stehen in der Projektdatei, lassen sich wählen, mit Griffen versetzen und gehen
+in den DXF-Export mit.
+
+| Befehl | Kürzel | was entsteht |
+|---|---|---|
+| Maß | `BM`/`DLI` | Längenmaß; ob waagerecht oder senkrecht gemessen wird, entscheidet die Richtung, in die man die Maßlinie zieht |
+| Maß ausgerichtet | `BMA`/`DAL` | parallel zur gemessenen Strecke – der wahre Abstand |
+| Maßkette | `BMK`/`DCO` | mehrere Maße auf einer Linie, auf Wunsch mit Gesamtmaß darunter |
+| Winkelmaß | `BMW`/`DAN` | Bogen zwischen zwei Schenkeln |
+| Koordinatenmaß | `KM` | Rechts- oder Hochwert an einem Punkt, mit Fahne |
+| Höhenkote | `HK` | Dreieck mit Höhenangabe, wie im Schnitt |
+| Text | `T` | freier Text an einem Punkt |
+| Hinweislinie | `HL`/`LE` | Text mit Fahne auf einen Punkt – für Positionsnummern |
+
+**Darstellung nach DIN 406-11**: die Maßlinie läuft parallel zum gemessenen
+Abstand, die Maßhilfslinien stehen senkrecht darauf und ragen darüber hinaus,
+die Maßzahl steht **über** der Maßlinie. Als Begrenzung ist im Bauwesen der
+**Schrägstrich** eingestellt, der Pfeil des Maschinenbaus ist wählbar. Die
+Maßzahl wird nie auf den Kopf gestellt: sie ist immer von unten oder von rechts
+zu lesen.
+
+**Die Texthöhe gilt in Metern** und ist damit maßstabsecht – 0,25 m sind bei
+1:50 fünf Millimeter auf dem Blatt. Einheit (m, cm, mm) und Nachkommastellen
+der Maßzahl sind einstellbar.
+
+**Eine Maßzahl lässt sich nicht überschreiben.** Sie wird aus den Punkten
+gerechnet, die sie verbindet. Ein Maß, das etwas anderes sagt als die Zeichnung,
+ist der häufigste Fehler in einer Bauzeichnung – deshalb gibt es ihn hier nicht.
+Ein Zusatz davor oder dahinter (`OK FFB`, `RF`) ist möglich, die Zahl bleibt
+gerechnet. Fasst man eine Maßlinie mit dem Griff an, verschiebt sich nur sie;
+fasst man einen Messpunkt an, ändert sich die Maßzahl mit.
+
+**Höhenkoten stehen immer in Metern mit drei Nachkommastellen** (DIN 1356-1),
+unabhängig von der eingestellten Maßeinheit – eine Höhenkote in Zentimetern gibt
+es auf keiner Bauzeichnung.
+
+**Im DXF** liegen Maßlinien, Maßhilfslinien und Beschriftung auf eigenen Ebenen
+(`BEMASSUNG`, `BEMASSUNG_HILFSLINIE`, `BESCHRIFTUNG`) und werden **aufgelöst**
+ausgegeben – als Linien und Texte, nicht als DIMENSION-Element, das in R12 einen
+eigenen Block bräuchte. Umlaute werden dabei umschrieben (`Stütze` → `Stuetze`),
+Grad, Plus-Minus und Durchmesser als R12-Steuerfolgen (`%%d`, `%%p`, `%%c`) –
+so kommt der Text in jedem Programm gleich an. Im Programm selbst und auf allen
+A4-Blättern bleiben die Umlaute erhalten.
+
 ### Tasten
 
 `F3` Objektfang · `F7` Raster · `F8` Ortho · `F9` Fang · `F10` Polar ·
@@ -221,9 +269,10 @@ zurück und stellen wieder her. Ein Buchstabe springt in die Befehlszeile.
 **Nicht enthalten**: Bögen, Kreise und Splines als Zeichenobjekte – das Modell
 dieser Anwendung kennt nur gerade Bauteile; deshalb bildet „Ecke" den
 Schnittpunkt (Halbmesser null) und keinen Rundungsbogen. Ebenso fehlen
-Schraffuren, Blöcke, externe Referenzen, Layoutbereiche, Bemaßung und Text als
-Zeichenobjekte und das Lesen und Schreiben von DWG – ausgegeben wird
-**DXF R12**, das jedes CAD liest.
+Schraffuren, Blöcke, externe Referenzen, Layoutbereiche, Radien- und
+Durchmessermaße (das Modell kennt keine Bögen), Toleranz- und Passmaße,
+mehrzeiliger Absatztext mit Umbruch sowie das Lesen und Schreiben von DWG –
+ausgegeben wird **DXF R12**, das jedes CAD liest.
 
 ## Anschlüsse
 

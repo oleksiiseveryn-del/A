@@ -88,6 +88,27 @@ function cadOverlaySVG(z) {
   if (!g.breite || !g.hoehe) return "";
   let svg = "";
 
+  /* Beschriftung ganz hinten: Maßlinien, Hilfslinien, Begrenzer und
+     Maßzahlen. Sie sind Teil der Zeichnung, nicht der Bedienung, und
+     sollen von Fangmarken und Griffen überdeckt werden, nicht
+     umgekehrt. */
+  if (z.anno) {
+    (z.anno.linien || []).forEach((l) => {
+      svg += `<line x1="${l.x1.toFixed(1)}" y1="${l.y1.toFixed(1)}" `
+        + `x2="${l.x2.toFixed(1)}" y2="${l.y2.toFixed(1)}" `
+        + `class="cadv-anno cadv-anno-${l.art}${l.gewaehlt ? " cadv-anno-warm" : ""}"/>`;
+    });
+    (z.anno.texte || []).forEach((t) => {
+      const anker = t.anker === "mitte" ? "middle" : (t.anker === "rechts" ? "end" : "start");
+      svg += `<text x="${t.x.toFixed(1)}" y="${t.y.toFixed(1)}" `
+        + `transform="rotate(${(t.winkel || 0).toFixed(2)} ${t.x.toFixed(1)} ${t.y.toFixed(1)})" `
+        + `text-anchor="${anker}" dominant-baseline="middle" `
+        + `style="font-size:${t.hoehe.toFixed(1)}px" `
+        + `class="cadv-annotext${t.gewaehlt ? " cadv-anno-warm" : ""}">`
+        + `${cadvEscape(t.text)}</text>`;
+    });
+  }
+
   // hervorgehobene Kanten (Auswahl) zuerst, damit sie hinten liegen
   (z.hervor || []).forEach((k) => {
     svg += `<line x1="${k.x1.toFixed(1)}" y1="${k.y1.toFixed(1)}" `

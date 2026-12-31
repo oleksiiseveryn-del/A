@@ -61,6 +61,10 @@
     nextAnschlussId: 1,
     fertigteile: new Map(),  // id -> Fertigteil { id, bezeichnung, art, felder, stueck }
     nextFertigteilId: 1,
+    // Beschriftung: Maße, Texte, Hinweislinien, Höhenkoten. Sie gehören
+    // zur Zeichnung, nicht zum Tragwerk – deshalb eine eigene Liste.
+    anno: new Map(),         // id -> { id, art, ebene, offset, … }
+    nextAnnoId: 1,
     aufmass: new Map(),   // id -> Aufmaßblatt { id, pos, kurztext, einheit, gewerk, grenze, ep, datum, aufgenommen, anerkannt, zeilen }
     nextAufmassId: 1,
     bautagebuch: new Map(), // id -> Bautag { id, datum, abschnitt, von, bis, pause, wetter, tempFrueh, …, firmen, geraete, leistungen, lieferungen, ereignisse }
@@ -244,6 +248,8 @@
     model.nextAnschlussId = 1;
     model.fertigteile.clear();
     model.nextFertigteilId = 1;
+    model.anno.clear();
+    model.nextAnnoId = 1;
     ftErgebnis = null;
     model.bautagebuch.clear();
     model.nextTagId = 1;
@@ -320,6 +326,9 @@
       syncing = true;
       result.setCameraState(state);
       syncing = false;
+      // Die Auflage liegt in Bildpunkten: dreht sich das Modell, muss
+      // sie neu geworfen werden, sonst stünde die Beschriftung still
+      if (typeof cadZeichneAuflage === "function") cadZeichneAuflage();
     },
     /* Die CAD-Ebene bekommt den Klick zuerst: läuft ein Befehl oder wird
        gewählt, verarbeitet sie ihn. Sonst gilt der Zeichenmodus wie bisher. */
@@ -3667,7 +3676,12 @@
     const modus = document.getElementById("dxfModus").value;
     const einheit = document.getElementById("dxfEinheit").value;
     const mitText = document.getElementById("dxfText").value === "ja";
-    const inhalt = dxfExport({ projekt: projektKopf(), bauteile, modus, einheit, text: mitText });
+    /* Beschriftung mitgeben: im Grundriss liegt sie in derselben Ebene
+       wie die Zeichnung, im räumlichen Modell nicht – dort wird sie
+       weggelassen, weil Maßlinien im Raum keine sinnvolle Lage haben. */
+    const beschriftung = modus === "grundriss" ? dxfBeschriftung() : [];
+    const inhalt = dxfExport({ projekt: projektKopf(), bauteile, modus, einheit,
+      text: mitText, beschriftung });
     const bericht = dxfBericht(inhalt, bauteile, modus, einheit);
     const name = (document.getElementById("projectName").value || "Projekt").replace(/\s+/g, "_");
     saveFile(`${name}_${modus === "modell" ? "Modell" : "Grundriss"}.dxf`, inhalt, "application/dxf");
@@ -3676,8 +3690,11 @@
       + `${bericht.elemente} Zeichenelemente auf ${bericht.ebenen} Ebenen · `
       + `Einheit ${bericht.einheit} · ${(bericht.groesse / 1024).toFixed(0)} kB · Fassung R12 (AC1009).`;
     setStatus(`DXF ausgegeben: ${bericht.modus}, ${bericht.elemente} Zeichenelemente auf `
-      + `${bericht.ebenen} Ebenen, Einheit ${bericht.einheit}. `
-      + "Bemaßung, Schraffur und Öffnungen sind nicht enthalten.", "ok");
+      + `${bericht.ebenen} Ebenen, Einheit ${bericht.einheit}`
+      + (beschriftung.length ? `, davon ${beschriftung.length} Beschriftungen` : "")
+      + ". Schraffur und Öffnungen sind nicht enthalten"
+      + (modus === "modell" && model.anno.size
+        ? "; die Beschriftung geht nur im Grundriss mit." : ".") , "ok");
   });
 
   /* ============================== Bestand: Punktwolke aus dem Laserscan */
@@ -6581,6 +6598,14 @@
           bezeichnung: betonBezeichnung(b) });
       }
     });
+    /* Beschriftungen sind über ihre Punkte zu fassen: so lassen sie sich
+       anklicken, wählen, löschen und mit Griffen verschieben. */
+    annoDerEbene().forEach((a) => {
+      annoPunkte(a).forEach((p, i) => {
+        punkte.push({ id: a.id, quelle: "anno", u: p.u, v: p.v, teil: i,
+          bezeichnung: (ANNO_ARTEN[a.art] || { name: a.art }).name });
+      });
+    });
     return { kanten, punkte };
   }
 
@@ -6667,9 +6692,8 @@
   function cadZeichneAuflage() {
     const ziel = cadEl("cadOverlay");
     if (!ziel) return;
-    if (!cadAktiv() && !cadGriffAktiv() && !cadZeiger && !cadLauf.auswahl.length) {
-      ziel.innerHTML = ""; return;
-    }
+    if (!cadAktiv() && !cadGriffAktiv() && !cadZeiger && !cadLauf.auswahl.length
+      && !model.anno.size) { ziel.innerHTML = ""; return; }
     const groesse = sketch.screenGroesse();
     const zeigerBild = cadZeigerBild;
     const basisBild = cadLauf.basis ? cadNachBild(cadLauf.basis) : null;
@@ -6697,8 +6721,36 @@
       if (cadGriffAktiv()) masstext = [CAD_GRIFF_MODI[cadGriffModus].name].concat(masstext);
     }
 
+    /* Hängt ein Griff an einer Beschriftung, wird sie schon während des
+       Zugs mit den neuen Punkten gezeichnet – man sieht die Maßzahl
+       mitlaufen, bevor man loslässt. */
+    let annoListe = annoDerEbene();
+    if (cadGriffAktiv() && cadZeiger) {
+      const aenderungen = cadGriffErgebnis(cadZeiger).filter((e) => e.ref.quelle === "anno");
+      if (aenderungen.length) {
+        annoListe = annoListe.map((a) => {
+          const meine = aenderungen.filter((e) => e.ref.id === a.id);
+          if (!meine.length) return a;
+          const kopie = JSON.parse(JSON.stringify(a));
+          meine.forEach((e) => {
+            if (e.annoAbbildung) annoObjektAbbilden(kopie, e.annoAbbildung);
+            else annoObjektPunktSetzen(kopie, e.ref.teil || 0, e.punkt);
+          });
+          return kopie;
+        });
+      }
+    }
+    const annoBild = annoListe.length
+      ? annoAufBildschirm(annoListe, annoVorgabenLesen()) : { linien: [], texte: [] };
+    // Gewählte Beschriftungen werden warm hervorgehoben
+    const annoGewaehlt = new Set(cadLauf.auswahl
+      .filter((r) => r.quelle === "anno").map((r) => r.id));
+    annoBild.linien.forEach((l) => { l.gewaehlt = annoGewaehlt.has(l.id); });
+    annoBild.texte.forEach((t) => { t.gewaehlt = annoGewaehlt.has(t.id); });
+
     ziel.innerHTML = cadOverlaySVG({
       groesse,
+      anno: annoBild,
       zeiger: zeigerBild,
       fang: cadFangTreffer && cadFangTreffer.marke !== "keine" && zeigerBild
         ? Object.assign({}, cadNachBild(cadFangTreffer),
@@ -6774,9 +6826,10 @@
       staebe: Array.from(model.members.entries()),
       bauteile: Array.from(model.elements.entries()),
       beton: Array.from(model.beton.entries()),
+      anno: Array.from(model.anno.entries()),
       auflager: Array.from(model.supports.entries()),
       lasten: Array.from(model.loads.entries()),
-      ids: [model.nextId, model.nextElementId, model.nextBetonId],
+      ids: [model.nextId, model.nextElementId, model.nextBetonId, model.nextAnnoId],
     });
   }
 
@@ -6786,11 +6839,13 @@
     model.members = new Map(d.staebe);
     model.elements = new Map(d.bauteile);
     model.beton = new Map(d.beton);
+    model.anno = new Map(d.anno || []);
     model.supports = new Map(d.auflager);
     model.loads = new Map(d.lasten);
     model.nextId = d.ids[0];
     model.nextElementId = d.ids[1];
     model.nextBetonId = d.ids[2];
+    if (d.ids[3] !== undefined) model.nextAnnoId = d.ids[3];
     lastSolution = null;
   }
 
@@ -6988,6 +7043,21 @@
     const s = cadSchrittJetzt();
     if (!s) return false;
     if (!s.wiederholt) return false;
+    /* Ein wiederholter Schritt mit `weiter` sammelt Punkte und übergibt
+       sie dann dem nächsten Schritt – so entsteht eine Maßkette: erst
+       die Punkte, dann die Lage der Maßlinie. */
+    if (s.weiter) {
+      if (cadLauf.punkte.length < 2) {
+        cadMeldung("Mindestens zwei Punkte angeben.", "fehler");
+        return true;
+      }
+      cadLauf.werte[cadLauf.schritt] = cadLauf.punkte.slice();
+      cadLauf.schritt += 1;
+      cadLauf.basis = null;
+      if (cadLauf.schritt >= cadLauf.befehl.schritte.length) cadAusfuehren();
+      else cadSchrittFragen();
+      return true;
+    }
     if (cadLauf.id === "flaeche") { cadAusfuehren(); return true; }
     const n = cadLauf.punkte.length;
     const id = cadLauf.id;
@@ -7082,6 +7152,17 @@
         setStatus(`Fläche ${cadZahlText(f.flaeche, 3)} m², Umfang ${cadZahlText(f.umfang, 3)} m.`, "ok");
         cadBefehlEnde(true);
         return;
+      } else if (CAD_BEFEHLE[id] && CAD_BEFEHLE[id].gruppe === "beschriften") {
+        const daten = annoAusBefehl(id, w);
+        if (!daten) throw new Error("Diese Beschriftung ist nicht zu bilden.");
+        cadMerken();
+        const eintrag = annoAnlegen(daten);
+        const g = annoGeometrie(eintrag, annoVorgabenLesen(),
+          eintrag.art === "hoehenkote" ? eintrag.hoehe : 0);
+        const wertText = g.wert !== undefined
+          ? ` – ${g.texte.length ? g.texte[g.texte.length - 1].text : cadZahlText(g.wert, 3)}`
+          : (g.texte.length ? ` – ${g.texte[0].text}` : "");
+        cadFertig(`${ANNO_ARTEN[eintrag.art].name} angelegt${wertText}.`);
       } else if (id === "ecke") {
         const r1 = w[0], r2 = w[1];
         const k1 = cadKante(r1.ref), k2 = cadKante(r2.ref);
@@ -7168,7 +7249,9 @@
       const k = cadKante(ref);
       if (!k) return;
       if (k.a) { if (cadSetzeKante(ref, abbildung(k.a), abbildung(k.b))) n += 1; }
-      else {
+      else if (ref.quelle === "anno") {
+        if (annoAbbilden(ref.id, abbildung)) n += 1;
+      } else {
         // Punktbauteil (Stütze, Fundament)
         const bt = model.beton.get(ref.id);
         if (bt) { bt.p1 = cadNachRaum(abbildung(k)); n += 1; }
@@ -7234,6 +7317,7 @@
           n += 1;
         }
       } else if (ref.quelle === "beton") { if (model.beton.delete(ref.id)) n += 1; }
+      else if (ref.quelle === "anno") { if (model.anno.delete(ref.id)) n += 1; }
     });
     cadLauf.auswahl = [];
     return n;
@@ -7416,6 +7500,232 @@
   }
 
 
+
+  /* ---- Beschriftung: Maße, Texte, Hinweislinien */
+
+  /** Vorgaben der Beschriftung aus den Eingabefeldern. */
+  function annoVorgabenLesen() {
+    const w = (id, ersatz) => {
+      const el = cadEl(id);
+      const z = el ? parseFloat(String(el.value).replace(",", ".")) : NaN;
+      return Number.isFinite(z) ? z : ersatz;
+    };
+    const wahl = (id, ersatz) => {
+      const el = cadEl(id);
+      return el ? el.value : ersatz;
+    };
+    return Object.assign({}, ANNO_VORGABEN, {
+      texthoehe: w("annoTexthoehe", 0.25),
+      nachkomma: Math.max(0, Math.round(w("annoNachkomma", 2))),
+      einheit: wahl("annoEinheit", "m"),
+      einheitZeigen: wahl("annoEinheitZeigen", "nein") === "ja",
+      begrenzer: wahl("annoBegrenzer", "schraeg"),
+    });
+  }
+
+  /** Eine Beschriftung anlegen. */
+  function annoAnlegen(daten) {
+    const { ebene, offset } = cadEbeneJetzt();
+    const id = model.nextAnnoId++;
+    const eintrag = Object.assign({ id, achse: sketch.workPlane.axis, offset }, daten);
+    model.anno.set(id, eintrag);
+    void ebene;
+    return eintrag;
+  }
+
+  /** Beschriftungen, die auf der aktuellen Arbeitsebene liegen. */
+  function annoDerEbene() {
+    const { offset } = cadEbeneJetzt();
+    const achse = sketch.workPlane.axis;
+    return Array.from(model.anno.values())
+      .filter((a) => a.achse === achse && Math.abs((a.offset || 0) - offset) < 0.01);
+  }
+
+  /**
+   * Die Beschriftung in die Bildschirmauflage zeichnen.
+   *
+   * Linien, Begrenzer und Text werden in Modellkoordinaten gerechnet und
+   * erst zum Zeichnen auf den Bildschirm geworfen. So hat die Texthöhe
+   * ein wirkliches Maß – 0,25 m sind bei 1:50 fünf Millimeter auf dem
+   * Blatt – und die Maßzahl dreht sich mit der Maßlinie.
+   */
+  function annoAufBildschirm(liste, vorgaben) {
+    const linien = [], texte = [];
+    const jeBildpunkt = sketch.meterJeBildpunkt();
+    liste.forEach((a) => {
+      const g = annoGeometrie(a, vorgaben, a.art === "hoehenkote" ? a.hoehe : 0);
+      g.linien.forEach((l) => {
+        const p = cadNachBild(l.a), q = cadNachBild(l.b);
+        linien.push({ x1: p.x, y1: p.y, x2: q.x, y2: q.y, art: l.art, id: a.id });
+      });
+      (g.begrenzer || []).forEach((b) => {
+        if (b.art === "pfeil") {
+          const pts = b.punkte.map(cadNachBild);
+          linien.push({ x1: pts[0].x, y1: pts[0].y, x2: pts[1].x, y2: pts[1].y,
+            art: "begrenzer", id: a.id });
+          linien.push({ x1: pts[1].x, y1: pts[1].y, x2: pts[2].x, y2: pts[2].y,
+            art: "begrenzer", id: a.id });
+          linien.push({ x1: pts[2].x, y1: pts[2].y, x2: pts[0].x, y2: pts[0].y,
+            art: "begrenzer", id: a.id });
+        } else {
+          const p = cadNachBild(b.a), q = cadNachBild(b.b);
+          linien.push({ x1: p.x, y1: p.y, x2: q.x, y2: q.y, art: "begrenzer", id: a.id });
+        }
+      });
+      g.texte.forEach((t) => {
+        const p = cadNachBild(t.p);
+        texte.push({ x: p.x, y: p.y, text: t.text, anker: t.anker,
+          // Die Texthöhe steht in Metern und wird auf Bildpunkte gebracht
+          hoehe: Math.max(7, t.hoehe / jeBildpunkt),
+          winkel: annoBildwinkel(t), id: a.id });
+      });
+    });
+    return { linien, texte };
+  }
+
+  /**
+   * Der Drehwinkel eines Textes auf dem Bildschirm.
+   *
+   * In der Ebene gerechnet ist er eindeutig; auf dem Bildschirm hängt er
+   * von der Blickrichtung ab. Deshalb wird die Richtung über zwei
+   * Punkte geworfen und daraus der Bildwinkel genommen – sonst stünde
+   * die Maßzahl schief, sobald man das Modell dreht.
+   */
+  function annoBildwinkel(t) {
+    const w = ((t.winkel || 0) * Math.PI) / 180;
+    const a = cadNachBild(t.p);
+    const b = cadNachBild({ u: t.p.u + Math.cos(w), v: t.p.v + Math.sin(w) });
+    let grad = (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
+    // auch auf dem Bildschirm nie auf dem Kopf
+    if (grad > 90) grad -= 180;
+    else if (grad <= -90) grad += 180;
+    return grad;
+  }
+
+  /** Eine Beschriftung aus dem laufenden Befehl bauen. */
+  function annoAusBefehl(id, werte) {
+    if (id === "mass" || id === "massAusgerichtet") {
+      const p1 = werte[0], p2 = werte[1], lage = werte[2];
+      let unterart = "ausgerichtet";
+      if (id === "mass") {
+        /* Wie in AutoCAD entscheidet die Zugrichtung: zieht man die
+           Maßlinie nach oben oder unten, wird waagerecht gemessen;
+           zieht man zur Seite, senkrecht. */
+        const mitte = { u: (p1.u + p2.u) / 2, v: (p1.v + p2.v) / 2 };
+        unterart = Math.abs(lage.v - mitte.v) >= Math.abs(lage.u - mitte.u)
+          ? "waagerecht" : "senkrecht";
+      }
+      return { art: "mass", unterart, p1, p2, lage };
+    }
+    if (id === "masskette") {
+      return { art: "kette", unterart: "ausgerichtet",
+        punkte: werte[0] || [], lage: werte[1], gesamt: werte[2] === "ja" };
+    }
+    if (id === "winkelmass") {
+      return { art: "winkel", scheitel: werte[0], p1: werte[1], p2: werte[2], lage: werte[3] };
+    }
+    if (id === "koordinatenmass") {
+      return { art: "koordinate", p: werte[0], lage: werte[1], achse: werte[2] };
+    }
+    if (id === "hoehenkote") {
+      return { art: "hoehenkote", p: werte[0], hoehe: werte[0].v, bezug: werte[1] || "" };
+    }
+    if (id === "text") {
+      return { art: "text", p: werte[0], text: werte[1] || "", drehung: 0 };
+    }
+    if (id === "hinweislinie") {
+      return { art: "hinweis", p: werte[0], lage: werte[1], text: werte[2] || "" };
+    }
+    return null;
+  }
+
+  /**
+   * Eine Beschriftung über eine Punktabbildung ändern.
+   *
+   * Verschieben, Drehen und Spiegeln fassen alle Punkte der
+   * Beschriftung gleichermaßen – die Maßzahl rechnet sich danach neu
+   * aus den neuen Punkten. Eine Maßzahl, die etwas anderes sagt als die
+   * Zeichnung, kann so nicht entstehen.
+   */
+  function annoObjektAbbilden(a, abbildung) {
+    if (!a) return false;
+    const ab = (p) => { const q = abbildung(p); return q ? { u: q.u, v: q.v } : p; };
+    if (a.art === "kette") a.punkte = (a.punkte || []).map(ab);
+    ["p", "p1", "p2", "scheitel", "lage"].forEach((k) => { if (a[k]) a[k] = ab(a[k]); });
+    if (a.art === "hoehenkote" && a.p) a.hoehe = a.p.v;
+    return true;
+  }
+
+  function annoAbbilden(id, abbildung) {
+    return annoObjektAbbilden(model.anno.get(id), abbildung);
+  }
+
+  /**
+   * Einen einzelnen Punkt einer Beschriftung versetzen.
+   *
+   * Das braucht der Griff: wer die Maßlinie anfasst, soll nur sie
+   * verschieben und nicht die Messpunkte – sonst änderte sich die
+   * Maßzahl, obwohl man nur die Lage richten wollte.
+   */
+  function annoObjektPunktSetzen(a, teil, ziel) {
+    if (!a) return false;
+    const setze = () => ({ u: ziel.u, v: ziel.v });
+    if (a.art === "kette") {
+      const n = (a.punkte || []).length;
+      if (teil < n) { a.punkte[teil] = setze(); return true; }
+      if (a.lage) { a.lage = setze(); return true; }
+      return false;
+    }
+    const schluessel = [];
+    ["p", "p1", "p2", "scheitel", "lage"].forEach((k) => { if (a[k]) schluessel.push(k); });
+    const k = schluessel[teil];
+    if (!k) return false;
+    a[k] = setze();
+    if (a.art === "hoehenkote" && k === "p") a.hoehe = a.p.v;
+    return true;
+  }
+
+  function annoPunktSetzen(id, teil, ziel) {
+    return annoObjektPunktSetzen(model.anno.get(id), teil, ziel);
+  }
+
+  /**
+   * Die Beschriftung für den DXF-Export aufbereiten.
+   *
+   * Gerechnet wird in den zwei Koordinaten der Arbeitsebene, ausgegeben
+   * wird im Grundriss (x nach rechts, y nach oben) – so, wie der
+   * DXF-Grundriss aufgebaut ist. Beschriftungen anderer Arbeitsebenen
+   * werden übergangen, weil sie in der Draufsicht keine Lage haben.
+   */
+  function dxfBeschriftung() {
+    const vorgaben = annoVorgabenLesen();
+    const ergebnis = [];
+    model.anno.forEach((a) => {
+      // Nur die Draufsicht: die Ebene XZ ist der Grundriss der Anwendung
+      if (a.achse !== "XZ" && a.achse !== "XY") return;
+      const g = annoGeometrie(a, vorgaben, a.art === "hoehenkote" ? a.hoehe : 0);
+      const nach = (q) => ({ x: q.u, y: q.v, z: 0 });
+      ergebnis.push({ art: a.art, geometrie: {
+        linien: (g.linien || []).map((l) => ({ art: l.art, a: nach(l.a), b: nach(l.b) })),
+        begrenzer: (g.begrenzer || []).map((b) => (b.art === "pfeil"
+          ? { art: "pfeil", punkte: b.punkte.map(nach) }
+          : { art: "strich", a: nach(b.a), b: nach(b.b) })),
+        texte: (g.texte || []).map((t) => ({ p: nach(t.p), hoehe: t.hoehe,
+          text: t.text, winkel: t.winkel || 0 })),
+      } });
+    });
+    return ergebnis;
+  }
+
+  /** Beschriftungen zählen – für die Meldung. */
+  function annoBericht() {
+    const liste = Array.from(model.anno.values());
+    const nach = {};
+    liste.forEach((a) => { nach[a.art] = (nach[a.art] || 0) + 1; });
+    return Object.keys(nach).map((k) =>
+      `${nach[k]} ${(ANNO_ARTEN[k] || { name: k }).name}`).join(", ");
+  }
+
   /* ---- Griffe: anfassen und ziehen ohne Befehl */
 
   let cadGriffe = [];           // zusammengefasste Griffe der Auswahl
@@ -7480,6 +7790,22 @@
     cadLauf.auswahl.forEach((ref) => {
       const k = o.kanten.find((x) => x.id === ref.id && x.quelle === ref.quelle);
       if (!k) {
+        /* Beschriftungen hängen mit mehreren Punkten im Raster. Beim
+           Strecken wandert nur der angefasste Punkt – wer die Maßlinie
+           richtet, will die Messpunkte nicht verschieben. Die übrigen
+           Betriebsarten fassen die ganze Beschriftung. */
+        if (ref.quelle === "anno") {
+          if (modus === "strecken") {
+            cadGriffHeiss.eintraege
+              .filter((e) => e.id === ref.id && e.quelle === "anno")
+              .forEach((e) => ergebnis.push({
+                ref: { id: ref.id, quelle: "anno", teil: e.teil },
+                punkt: { u: ziel.u, v: ziel.v } }));
+          } else {
+            ergebnis.push({ ref, annoAbbildung: (p) => cadGriffPunkt(p, true, ziel, modus) });
+          }
+          return;
+        }
         // Punktbauteil: nur beim Verschieben und bei den Abbildungen bewegt
         const pt = o.punkte.find((x) => x.id === ref.id && x.quelle === ref.quelle);
         if (!pt) return;
@@ -7529,9 +7855,15 @@
     let n = 0;
     ergebnis.forEach((e) => {
       if (e.kante) { if (cadSetzeKante(e.ref, e.kante.a, e.kante.b)) n += 1; }
-      else if (e.punkt) {
-        const bt = model.beton.get(e.ref.id);
-        if (bt) { bt.p1 = cadNachRaum(e.punkt); n += 1; }
+      else if (e.annoAbbildung) {
+        if (annoAbbilden(e.ref.id, e.annoAbbildung)) n += 1;
+      } else if (e.punkt) {
+        if (e.ref.quelle === "anno") {
+          if (annoPunktSetzen(e.ref.id, e.ref.teil || 0, e.punkt)) n += 1;
+        } else {
+          const bt = model.beton.get(e.ref.id);
+          if (bt) { bt.p1 = cadNachRaum(e.punkt); n += 1; }
+        }
       }
     });
     const modus = CAD_GRIFF_MODI[cadGriffModus];
@@ -7681,6 +8013,7 @@
     const s = cadSchrittJetzt();
     if (!text) {
       if (cadEnterImSchritt()) return;
+      if (s && s.art === "text" && s.leerErlaubt) { cadWertAnnehmen(""); return; }
       if (s && s.standard !== undefined) { cadWertAnnehmen(s.standard); return; }
       cadAbbruch();
       return;
@@ -7703,6 +8036,7 @@
       cadWertAnnehmen(z);
       return;
     }
+    if (s.art === "text") { cadWertAnnehmen(text); return; }
     if (s.art === "wahl") {
       const t = text.toLowerCase();
       const treffer = s.werte.find(([w]) => w.indexOf(t) === 0 || t.indexOf(w) === 0);
@@ -7767,14 +8101,14 @@
   });
 
   function cadHilfeZeigen() {
-    const nachGruppe = { zeichnen: [], aendern: [], messen: [], sonstiges: [] };
+    const nachGruppe = { zeichnen: [], aendern: [], beschriften: [], messen: [], sonstiges: [] };
     Object.keys(CAD_BEFEHLE).forEach((id) => {
       const b = CAD_BEFEHLE[id];
       (nachGruppe[b.gruppe] || nachGruppe.sonstiges).push(
         `${b.kurz.slice(0, 2).join(" / ").toUpperCase()} – ${b.name}`);
     });
-    const titel = { zeichnen: "Zeichnen", aendern: "Ändern", messen: "Messen",
-      sonstiges: "Sonstiges" };
+    const titel = { zeichnen: "Zeichnen", aendern: "Ändern", beschriften: "Beschriften",
+      messen: "Messen", sonstiges: "Sonstiges" };
     Object.keys(nachGruppe).forEach((g) => {
       if (!nachGruppe[g].length) return;
       cadMeldung(`${titel[g]}: ${nachGruppe[g].join("  ·  ")}`, "echo");
@@ -7898,6 +8232,21 @@
   function cadVerarbeiteKlick(ereignis) {
     return cadKlick(ereignis);
   }
+
+  ["annoTexthoehe", "annoEinheit", "annoNachkomma", "annoEinheitZeigen", "annoBegrenzer"]
+    .forEach((id) => {
+      const el = cadEl(id);
+      if (el) el.addEventListener("change", () => cadZeichneAuflage());
+    });
+
+  cadEl("annoHilfe").addEventListener("click", () => {
+    Object.keys(CAD_BEFEHLE).forEach((id) => {
+      const b = CAD_BEFEHLE[id];
+      if (b.gruppe !== "beschriften") return;
+      cadMeldung(`${b.kurz.slice(0, 2).join(" / ").toUpperCase()} – ${b.name}: ${b.hinweis}`, "echo");
+    });
+    cadEingabeFeld.focus();
+  });
 
   cadSchalterZeigen();
   cadOfangListeBauen();
@@ -9067,6 +9416,9 @@
       naechsteAnschlussId: model.nextAnschlussId,
       fertigteile: Array.from(model.fertigteile.values()),
       naechsteFertigteilId: model.nextFertigteilId,
+      beschriftung: Array.from(model.anno.values()),
+      naechsteAnnoId: model.nextAnnoId,
+      beschriftungVorgaben: annoVorgabenLesen(),
       aufmass: Array.from(model.aufmass.values()),
       naechsteAufmassId: model.nextAufmassId,
       bautagebuch: Array.from(model.bautagebuch.values()),
@@ -9175,6 +9527,9 @@
     (data.betonteile || []).forEach((b) => model.beton.set(b.id, b));
     model.nextBetonId = data.naechsteBetonId || (model.beton.size + 1);
     (data.anschluesse || []).forEach((a) => model.anschluesse.set(a.id, a));
+    (data.beschriftung || []).forEach((a) => model.anno.set(a.id, a));
+    model.nextAnnoId = data.naechsteAnnoId
+      || (Math.max(0, ...(data.beschriftung || []).map((a) => a.id)) + 1);
     (data.fertigteile || []).forEach((t) => model.fertigteile.set(t.id, t));
     model.nextFertigteilId = data.naechsteFertigteilId
       || (Math.max(0, ...(data.fertigteile || []).map((t) => t.id)) + 1);
@@ -9267,6 +9622,14 @@
         set("transportKm", t.boden.transportKm, "12");
         set("transportPreis", t.boden.transportPreis, "0.35");
       }
+    }
+    if (data.beschriftungVorgaben) {
+      const bv = data.beschriftungVorgaben;
+      set("annoTexthoehe", bv.texthoehe, "0.25");
+      set("annoEinheit", bv.einheit, "m");
+      set("annoNachkomma", bv.nachkomma, "2");
+      set("annoEinheitZeigen", bv.einheitZeigen ? "ja" : "nein", "nein");
+      set("annoBegrenzer", bv.begrenzer, "schraeg");
     }
     if (data.logistik) {
       const lgd = data.logistik;

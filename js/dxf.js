@@ -54,6 +54,20 @@ const DXF_EBENEN = {
 /** Ebene für die Beschriftung. */
 const DXF_EBENE_TEXT = { ebene: "TEXT_BEZEICHNUNG", farbe: 7 };
 
+/**
+ * Ebenen der Beschriftung.
+ *
+ * Maßlinien, Maßhilfslinien und Maßzahlen liegen in eigenen Ebenen,
+ * damit sie sich im empfangenden Programm getrennt schalten lassen –
+ * so hält es jede Bauzeichnung.
+ */
+const DXF_EBENEN_ANNO = {
+  masslinie: { ebene: "BEMASSUNG", farbe: 7 },
+  hilfslinie: { ebene: "BEMASSUNG_HILFSLINIE", farbe: 8 },
+  begrenzer: { ebene: "BEMASSUNG", farbe: 7 },
+  text: { ebene: "BESCHRIFTUNG", farbe: 7 },
+};
+
 /** Maßeinheiten der Zeichnung: Faktor gegen die Modelleinheit Meter. */
 const DXF_EINHEITEN = {
   m: { name: "Meter", faktor: 1, kennung: 6, texthoehe: 0.25 },
@@ -81,6 +95,43 @@ function dxfGeschossKurz(name) {
 }
 
 /** Zahl in der Schreibweise der DXF-Datei: Punkt als Dezimalzeichen. */
+/**
+ * Text für DXF R12 sicher machen.
+ *
+ * Eine R12-Datei trägt ihre Zeichensatzangabe im Kopf ($DWGCODEPAGE);
+ * der Browser schreibt die Datei aber als UTF-8. Beides zusammen macht
+ * aus „Stütze" ein „StÃ¼tze". Statt die Datei umzukodieren – was die
+ * Weitergabe an die Windows-Anwendung erschweren würde – bleibt der
+ * Text auf dem Zeichenvorrat, den jedes CAD gleich liest:
+ *
+ *   °  →  %%d      Gradzeichen (R12-Steuerfolge)
+ *   ±  →  %%p      Plus-Minus
+ *   Ø  →  %%c      Durchmesser
+ *   Ü  →  UE       Umlaute werden umschrieben
+ *   –  →  -        Gedankenstrich
+ *
+ * Das ist verlustbehaftet in der Schreibweise, aber nicht im Sinn, und
+ * es kommt überall gleich an. Im Programm selbst und auf allen Blättern
+ * bleiben die Umlaute erhalten – nur die DXF-Weitergabe schreibt um.
+ */
+const DXF_UMSCHRIFT = {
+  "°": "%%d", "±": "%%p", "Ø": "%%c", "ø": "%%c",
+  "Ä": "AE", "Ö": "OE", "Ü": "UE", "ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss",
+  "–": "-", "—": "-", "„": "\"", "“": "\"", "”": "\"", "‚": "'", "‘": "'", "’": "'",
+  "×": "x", "·": ".", "²": "2", "³": "3", "≤": "<=", "≥": ">=", "…": "...",
+  "Δ": "d", "φ": "phi", "σ": "sigma", "η": "eta", "Ψ": "psi", "ψ": "psi", "γ": "gamma",
+};
+
+function dxfTextSicher(text) {
+  let t = String(text === undefined || text === null ? "" : text)
+    .replace(/[\r\n]+/g, " ");
+  Object.keys(DXF_UMSCHRIFT).forEach((z) => {
+    if (t.indexOf(z) >= 0) t = t.split(z).join(DXF_UMSCHRIFT[z]);
+  });
+  // was danach noch außerhalb des Zeichenvorrats liegt, entfällt
+  return t.replace(/[^\x20-\x7E]/g, "");
+}
+
 function dxfZahl(wert) {
   const w = Number.isFinite(wert) ? wert : 0;
   return (Math.abs(w) < 1e-9 ? 0 : w).toFixed(6);
@@ -173,8 +224,8 @@ class DxfDatei {
     this.paar(0, "TEXT").paar(8, e);
     this.koordinaten(0, punkt);
     this.paar(40, dxfZahl(hoehe * this.faktor));
-    // Sonderzeichen bleiben erhalten; Steuerzeichen und Zeilenumbrüche nicht
-    this.paar(1, String(inhalt).replace(/[\r\n]+/g, " "));
+    // Umlaute und Sonderzeichen werden R12-sicher umgeschrieben
+    this.paar(1, dxfTextSicher(inhalt));
     this.paar(50, dxfZahl(drehung || 0));
     this.paar(72, 1).paar(73, 2);   // waagerecht und lotrecht mittig
     this.koordinaten(1, punkt);
@@ -201,6 +252,9 @@ class DxfDatei {
     const paar = (c, w) => kopf.push(String(c), String(w));
     paar(0, "SECTION"); paar(2, "HEADER");
     paar(9, "$ACADVER"); paar(1, "AC1009");
+    // Der Text ist auf den ASCII-Vorrat umgeschrieben; die Angabe sagt
+    // dem lesenden Programm, wie es die Datei zu deuten hat
+    paar(9, "$DWGCODEPAGE"); paar(3, "ANSI_1252");
     paar(9, "$INSBASE"); paar(10, dxfZahl(0)); paar(20, dxfZahl(0)); paar(30, dxfZahl(0));
     paar(9, "$EXTMIN"); paar(10, dxfZahl(min.x)); paar(20, dxfZahl(min.y)); paar(30, dxfZahl(min.z));
     paar(9, "$EXTMAX"); paar(10, dxfZahl(max.x)); paar(20, dxfZahl(max.y)); paar(30, dxfZahl(max.z));
@@ -381,6 +435,30 @@ function dxfExport(daten) {
         { x: lage.x, y: lage.y, z: lage.z + (b.koerper.hoehe || 0) + einheit.texthoehe },
         einheit.texthoehe, b.bezeichnung, 0);
     }
+  });
+
+  /* Beschriftung: Maße, Texte, Hinweislinien und Höhenkoten.
+     Ausgegeben wird sie aufgelöst – als Linien und Texte, nicht als
+     DIMENSION-Element. Ein DXF R12 kann ein Maß nur mit einem
+     zugehörigen Block beschreiben; aufgelöst kommt es überall gleich
+     an und sieht aus wie gezeichnet. Dass die Maßzahl danach nicht
+     mehr mitrechnet, ist bei einer Weitergabe gewollt. */
+  (daten.beschriftung || []).forEach((a) => {
+    const g = a.geometrie;
+    if (!g) return;
+    (g.linien || []).forEach((l) => {
+      const e = DXF_EBENEN_ANNO[l.art] || DXF_EBENEN_ANNO.masslinie;
+      d.linie(e.ebene, e.farbe, l.a, l.b);
+    });
+    (g.begrenzer || []).forEach((bg) => {
+      const e = DXF_EBENEN_ANNO.begrenzer;
+      if (bg.art === "pfeil") d.polylinie(e.ebene, e.farbe, bg.punkte, true);
+      else d.linie(e.ebene, e.farbe, bg.a, bg.b);
+    });
+    (g.texte || []).forEach((t) => {
+      const e = DXF_EBENEN_ANNO.text;
+      d.text(e.ebene, e.farbe, t.p, t.hoehe, t.text, t.winkel || 0);
+    });
   });
 
   return d.fertig(einheit);

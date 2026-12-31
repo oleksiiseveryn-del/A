@@ -687,6 +687,71 @@ const CAD_BEFEHLE = {
     hinweis: "Ausgewählte Objekte entfernen.",
     schritte: [{ art: "auswahl", text: "Objekte wählen" }],
   },
+  mass: {
+    name: "Maß", gruppe: "beschriften", kurz: ["bm", "mass", "dli", "dimlinear"],
+    hinweis: "Längenmaß zwischen zwei Punkten. Ob waagerecht oder senkrecht gemessen "
+      + "wird, entscheidet die Richtung, in die man die Maßlinie zieht.",
+    schritte: [{ art: "punkt", text: "erster Messpunkt" },
+      { art: "punkt", text: "zweiter Messpunkt" },
+      { art: "punkt", text: "Lage der Maßlinie" }],
+  },
+  massAusgerichtet: {
+    name: "Maß ausgerichtet", gruppe: "beschriften",
+    kurz: ["bma", "massa", "dal", "dimaligned"],
+    hinweis: "Längenmaß parallel zur gemessenen Strecke – der wahre Abstand, "
+      + "nicht seine Waagerechte oder Senkrechte.",
+    schritte: [{ art: "punkt", text: "erster Messpunkt" },
+      { art: "punkt", text: "zweiter Messpunkt" },
+      { art: "punkt", text: "Lage der Maßlinie" }],
+  },
+  masskette: {
+    name: "Maßkette", gruppe: "beschriften", kurz: ["bmk", "masskette", "dco", "kette"],
+    hinweis: "Mehrere Maße auf einer Linie. Punkte nacheinander angeben, Enter "
+      + "schließt die Kette ab, dann die Lage der Maßlinie zeigen.",
+    schritte: [{ art: "punkt", text: "Punkt der Kette oder [Enter schließt ab]",
+      wiederholt: true, weiter: true },
+    { art: "punkt", text: "Lage der Maßlinie" },
+    { art: "wahl", text: "Gesamtmaß darunter?", standard: "ja",
+      werte: [["ja", "Ja"], ["nein", "Nein"]] }],
+  },
+  winkelmass: {
+    name: "Winkelmaß", gruppe: "beschriften", kurz: ["bmw", "winkelmass", "dan", "dimangular"],
+    hinweis: "Winkel zwischen zwei Schenkeln. Erst den Scheitel, dann je einen "
+      + "Punkt auf beiden Schenkeln, zuletzt den Halbmesser des Bogens.",
+    schritte: [{ art: "punkt", text: "Scheitelpunkt" },
+      { art: "punkt", text: "Punkt auf dem ersten Schenkel" },
+      { art: "punkt", text: "Punkt auf dem zweiten Schenkel" },
+      { art: "punkt", text: "Lage des Bogens" }],
+  },
+  koordinatenmass: {
+    name: "Koordinatenmaß", gruppe: "beschriften", kurz: ["km", "koordinatenmass", "dor"],
+    hinweis: "Rechtswert oder Hochwert an einem Punkt, mit Fahne.",
+    schritte: [{ art: "punkt", text: "Punkt" },
+      { art: "punkt", text: "Lage der Fahne" },
+      { art: "wahl", text: "welcher Wert", standard: "u",
+        werte: [["u", "Rechtswert (waagerecht)"], ["v", "Hochwert (senkrecht)"]] }],
+  },
+  hoehenkote: {
+    name: "Höhenkote", gruppe: "beschriften", kurz: ["hk", "hoehenkote", "kote"],
+    hinweis: "Dreieck mit Höhenangabe, wie im Schnitt. Die Höhe ist die "
+      + "senkrechte Koordinate des Punktes.",
+    schritte: [{ art: "punkt", text: "Punkt der Höhenlage" },
+      { art: "text", text: "Bezug (z. B. OK FFB) oder [Enter für keinen]", leerErlaubt: true }],
+  },
+  text: {
+    name: "Text", gruppe: "beschriften", kurz: ["t", "text", "dt", "mt"],
+    hinweis: "Freier Text an einem Punkt. Die Texthöhe gilt in Metern und "
+      + "bestimmt die Größe auf dem Plan.",
+    schritte: [{ art: "punkt", text: "Einfügepunkt" },
+      { art: "text", text: "Text" }],
+  },
+  hinweislinie: {
+    name: "Hinweislinie", gruppe: "beschriften", kurz: ["hl", "hinweis", "le", "leader"],
+    hinweis: "Text mit Fahne auf einen Punkt – für Positionsnummern und Bauteilangaben.",
+    schritte: [{ art: "punkt", text: "Bezugspunkt (Pfeilspitze)" },
+      { art: "punkt", text: "Knickpunkt der Fahne" },
+      { art: "text", text: "Text" }],
+  },
   messen: {
     name: "Messen", gruppe: "messen", kurz: ["me", "messen", "di", "dist"],
     hinweis: "Abstand, Winkel und Koordinatendifferenz zweier Punkte.",
@@ -779,18 +844,19 @@ function cadGriffeSammeln(kanten, punkte, auswahl) {
   const gewaehlt = (o) => (auswahl || []).some((r) => r.id === o.id && r.quelle === o.quelle);
   const gruppen = [];
   const schluessel = 1e6;                              // Zusammenfassen auf 1 µm
-  const nimm = (u, v, id, quelle, rolle) => {
+  const nimm = (u, v, id, quelle, rolle, teil) => {
     const ru = Math.round(u * schluessel), rv = Math.round(v * schluessel);
     let g = gruppen.find((x) => x.ru === ru && x.rv === rv);
     if (!g) { g = { ru, rv, u, v, eintraege: [] }; gruppen.push(g); }
-    g.eintraege.push({ id, quelle, rolle });
+    g.eintraege.push({ id, quelle, rolle, teil });
   };
   (kanten || []).filter(gewaehlt).forEach((k) => {
     nimm(k.a.u, k.a.v, k.id, k.quelle, "a");
     nimm(k.b.u, k.b.v, k.id, k.quelle, "b");
     nimm((k.a.u + k.b.u) / 2, (k.a.v + k.b.v) / 2, k.id, k.quelle, "mitte");
   });
-  (punkte || []).filter(gewaehlt).forEach((p) => nimm(p.u, p.v, p.id, p.quelle, "punkt"));
+  (punkte || []).filter(gewaehlt).forEach((p) =>
+    nimm(p.u, p.v, p.id, p.quelle, "punkt", p.teil));
   return gruppen.map((g) => ({ u: g.u, v: g.v, eintraege: g.eintraege }));
 }
 
