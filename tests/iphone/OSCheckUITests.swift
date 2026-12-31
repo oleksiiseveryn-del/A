@@ -32,12 +32,13 @@ final class OSCheckUITests: XCTestCase {
         add.tap()
         let confirm = safari.buttons["Add"].firstMatch
         XCTAssertTrue(confirm.waitForExistence(timeout: 20))
+        for _ in 0..<60 where !confirm.isEnabled { sleep(1) }
         shot("home-1-hinzufuegen")
         confirm.tap()
         sleep(3)
         XCUIDevice.shared.press(.home)
         let symbol = springboard.icons["OS"].firstMatch
-        XCTAssertTrue(symbol.waitForExistence(timeout: 20))
+        if !symbol.waitForExistence(timeout: 20) { shot("home-fehler"); XCTFail("Symbol OS fehlt") }
         for _ in 0..<4 where !symbol.isHittable { springboard.swipeLeft() }
         shot("home-2-symbol")
         symbol.tap()
@@ -72,7 +73,9 @@ final class OSCheckUITests: XCTestCase {
             print("PRÜFUNG \(name): Senden bis \(send.frame.maxY), Tastatur ab \(keyboard.frame.minY), Kopfzeile ab \(app.webViews.buttons["Zurück"].firstMatch.frame.minY)")
             XCTAssertLessThanOrEqual(send.frame.maxY, keyboard.frame.minY + 1, "Tastatur verdeckt den Senden-Knopf")
         } else { print("PRÜFUNG \(name): keine Bildschirmtastatur") }
-        tap(app, "SMS")
+        // Buttons with an on/off state are listed as switches, so search every kind.
+        app.webViews.descendants(matching: .any).matching(NSPredicate(format: "label == 'SMS'")).firstMatch.tap()
+        sleep(1)
         tap(app, "Senden")
         if !messages.wait(for: .runningForeground, timeout: 8) {
             shot(name + "-4-rueckfrage")
