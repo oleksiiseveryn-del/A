@@ -1,9 +1,9 @@
 name: Web-App im iPhone-Simulator prüfen
 
-# Runs the app in the real Safari of an iPhone simulator, with screenshots.
+# Uses the app with real touches in Safari and from the home screen of an iPhone simulator.
 on:
   push:
-    paths: ["web/**", "tests/**", ".github/workflows/web-test.yml"]
+    paths: ["web/**", "tests/iphone/**", ".github/workflows/web-test.yml"]
   workflow_dispatch:
 
 permissions:
@@ -16,25 +16,26 @@ concurrency:
 jobs:
   iphone:
     runs-on: macos-15-intel # separate pool, the arm64 one had no free machines
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Start simulator, Safari driver and app
+      - name: Build the test
         run: |
+          brew install xcodegen
+          cd tests/iphone && xcodegen generate
           UDID=$(xcrun simctl list devices available | grep -m1 -E 'iPhone 1[5-9]' | grep -oE '[0-9A-F-]{36}')
           echo "UDID=$UDID" >> "$GITHUB_ENV"
           defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
           xcrun simctl boot "$UDID"
+          xcodebuild build-for-testing -project OSCheck.xcodeproj -scheme OSCheck -destination "id=$UDID" -derivedDataPath build -quiet
           xcrun simctl bootstatus "$UDID" -b
-          sudo safaridriver --enable
+      - name: Use the app
+        run: |
           (cd web && python3 -m http.server 8765 >/dev/null 2>&1 &)
-          (safaridriver -p 4444 >/dev/null 2>&1 &)
-          open -a Simulator --args -CurrentDeviceUDID "$UDID"
-          sleep 20
-          # The first start of Safari takes long on a fresh simulator.
-          xcrun simctl openurl "$UDID" http://localhost:8765/ || true
-          sleep 40
-      - run: node tests/iphone-simulator.js http://localhost:8765/ "$UDID" bilder
+          cd tests/iphone
+          set -o pipefail
+          xcodebuild test-without-building -project OSCheck.xcodeproj -scheme OSCheck -destination "id=$UDID" -derivedDataPath build \
+            -test-timeouts-enabled YES -maximum-test-execution-time-allowance 600 | tee log.txt | grep -E "PRÜFUNG|SICHTBAR|error:|Test Case|Executed|TEST "
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: iphone, path: bilder }
+        with: { name: iphone, path: /tmp/os-bilder }

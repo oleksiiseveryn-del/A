@@ -1,7 +1,7 @@
 "use strict";
 // OS Web (PWA): runs in Safari and from the iPhone home screen. All data stays on this device.
 
-const APP_VERSION = "2026.12.31-1";
+const APP_VERSION = "2026.12.31-2";
 const INTRO_VERSION = 3; // raise to show the introduction again
 
 // ---------------------------------------------------------------------------
@@ -874,7 +874,10 @@ async function shareToApp(c, list, text) {
     await files.put("local:" + key, file);
     pushOutgoing(c, { attachment: { kind: kindFor(file.type), name: file.name, mime: file.type, size: file.size, src: { type: "local", key } } });
   }
-  if (text) pushOutgoing(c, { text });
+  if (text) {
+    pushOutgoing(c, { text });
+    toast("Fehlt der Text in der anderen App? Er ist kopiert, einfach einsetzen.");
+  }
 }
 
 function ensureContactChat(k, channel) {
@@ -2190,7 +2193,7 @@ const ui = { tab: "inbox", filter: "all", search: "", chatID: null, editing: nul
 const view = { update() {} };
 
 const icon = (name, cls = "") => `<svg class="ic ${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
-const channelDot = (id) => `<i class="dot" style="background:${PLATFORMS[id].color}">${esc(PLATFORMS[id].abbr)}</i>`;
+const channelDot = (id) => `<i class="dot" aria-hidden="true" style="background:${PLATFORMS[id].color}">${esc(PLATFORMS[id].abbr)}</i>`;
 
 // Initials in the contact's colour with a small badge for the messenger.
 function avatar(c) {

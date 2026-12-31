@@ -1,0 +1,136 @@
+import XCTest
+
+/// Uses OS like a person: real Safari, real touches, real keyboard, real hand-over to Messages.
+/// Screenshots land in /tmp/os-bilder on the Mac.
+final class OSCheckUITests: XCTestCase {
+    private let address = URL(string: "http://localhost:8765/")!
+    private let safari = XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")
+    private let webApp = XCUIApplication(bundleIdentifier: "com.apple.webapp")
+    private let messages = XCUIApplication(bundleIdentifier: "com.apple.MobileSMS")
+    private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+
+    override func setUp() { continueAfterFailure = false }
+
+    func test1Safari() {
+        safari.launch()
+        safari.open(address)
+        introduction(safari, steps: 3)
+        shot("safari-1-chats")
+        writeMessage(safari, "safari")
+        sections(safari, "safari")
+    }
+
+    func test2HomeScreen() {
+        safari.launch()
+        safari.open(address)
+        let share = safari.buttons["ShareButton"].firstMatch
+        XCTAssertTrue(share.waitForExistence(timeout: 30))
+        share.tap()
+        let add = safari.descendants(matching: .any).matching(NSPredicate(format: "label == 'Add to Home Screen'")).firstMatch
+        for _ in 0..<5 where !(add.waitForExistence(timeout: 3) && add.isHittable) { safari.swipeUp() }
+        shot("home-0-teilen")
+        add.tap()
+        let confirm = safari.buttons["Add"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 20))
+        shot("home-1-hinzufuegen")
+        confirm.tap()
+        sleep(3)
+        XCUIDevice.shared.press(.home)
+        let symbol = springboard.icons["OS"].firstMatch
+        XCTAssertTrue(symbol.waitForExistence(timeout: 20))
+        for _ in 0..<4 where !symbol.isHittable { springboard.swipeLeft() }
+        shot("home-2-symbol")
+        symbol.tap()
+        sleep(5)
+        shot("home-3-start")
+        introduction(webApp, steps: 2)
+        writeMessage(webApp, "home")
+        sections(webApp, "home")
+    }
+
+    // MARK: - Steps
+
+    private func introduction(_ app: XCUIApplication, steps: Int) {
+        for _ in 1..<steps { tap(app, "Weiter") }
+        tap(app, "OS starten")
+    }
+
+    /// New contact, message with the keyboard open, hand-over by SMS, back to the same chat.
+    private func writeMessage(_ app: XCUIApplication, _ name: String) {
+        tap(app, "Neu")
+        type(app.webViews.textFields["Name"].firstMatch, "Peter Muster")
+        type(app.webViews.textFields["Telefon"].firstMatch, "01711234567")
+        shot(name + "-2-kontakt")
+        tap(app, "Speichern und schreiben")
+        let draft = app.webViews.textViews["Nachricht"].firstMatch
+        type(draft, "Hallo aus OS")
+        sleep(1)
+        shot(name + "-3-tastatur")
+        let send = app.webViews.buttons["Senden"].firstMatch
+        let keyboard = app.keyboards.firstMatch
+        if keyboard.exists {
+            print("PRÜFUNG \(name): Senden bis \(send.frame.maxY), Tastatur ab \(keyboard.frame.minY), Kopfzeile ab \(app.webViews.buttons["Zurück"].firstMatch.frame.minY)")
+            XCTAssertLessThanOrEqual(send.frame.maxY, keyboard.frame.minY + 1, "Tastatur verdeckt den Senden-Knopf")
+        } else { print("PRÜFUNG \(name): keine Bildschirmtastatur") }
+        tap(app, "SMS")
+        tap(app, "Senden")
+        if !messages.wait(for: .runningForeground, timeout: 8) {
+            shot(name + "-4-rueckfrage")
+            for owner in [app, springboard] {
+                let open = owner.buttons.matching(NSPredicate(format: "label IN {'Open', 'Öffnen'}")).firstMatch
+                if open.exists { open.tap(); break }
+            }
+        }
+        XCTAssertTrue(messages.wait(for: .runningForeground, timeout: 15), "Nachrichten öffnet sich nicht")
+        sleep(3)
+        shot(name + "-5-nachrichten")
+        let text = messages.descendants(matching: .any).matching(NSPredicate(format: "value CONTAINS 'Hallo aus OS' OR label CONTAINS 'Hallo aus OS'")).firstMatch
+        print("PRÜFUNG \(name): Text in Nachrichten \(text.waitForExistence(timeout: 10))")
+        app.activate()
+        sleep(2)
+        shot(name + "-6-zurueck")
+        XCTAssertTrue(app.webViews.staticTexts.matching(NSPredicate(format: "label CONTAINS 'an SMS übergeben'")).firstMatch.waitForExistence(timeout: 15), "Chat nach der Rückkehr nicht da")
+        tap(app, "Diktieren")
+        sleep(2)
+        shot(name + "-7-diktat")
+        for owner in [app, springboard] {
+            let refuse = owner.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Don' OR label == 'Cancel'")).firstMatch
+            if refuse.exists { refuse.tap() }
+        }
+        sleep(1)
+        tap(app, "Zurück")
+    }
+
+    private func sections(_ app: XCUIApplication, _ name: String) {
+        for section in ["Kontakte", "Anrufe", "Aufgaben", "Mehr"] {
+            tap(app, section, prefix: true)
+            sleep(1)
+            shot("\(name)-8-\(section.lowercased())")
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func shot(_ name: String) {
+        let folder = "/tmp/os-bilder"
+        try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: "\(folder)/\(name).png"))
+    }
+
+    private func tap(_ app: XCUIApplication, _ label: String, prefix: Bool = false) {
+        let format = prefix ? "label BEGINSWITH %@" : "label == %@"
+        let button = app.webViews.buttons.matching(NSPredicate(format: format, label)).firstMatch
+        if !button.waitForExistence(timeout: 20) {
+            shot("fehler")
+            print("SICHTBAR: \(app.webViews.buttons.allElementsBoundByIndex.prefix(40).map(\.label))")
+            XCTFail("Knopf fehlt: \(label)")
+        }
+        button.tap()
+    }
+
+    private func type(_ field: XCUIElement, _ text: String) {
+        if !field.waitForExistence(timeout: 20) { shot("fehler"); XCTFail("Feld fehlt: \(field)") }
+        field.tap()
+        field.typeText(text)
+    }
+}
