@@ -49,8 +49,13 @@ final class OSCheckUITests: XCTestCase {
         shot("home-2-symbol")
         guard let symbol else { return XCTFail("Symbol OS fehlt") }
         symbol.tap()
-        sleep(5)
-        shot("home-3-start")
+        // Watch the start: a white or grey screen must turn into OS.
+        for second in stride(from: 5, through: 120, by: 5) {
+            let ready = webApp.webViews.buttons["Weiter"].firstMatch.waitForExistence(timeout: 5)
+            print("PRÜFUNG home: nach \(second) s sichtbar \(ready), Zustand \(webApp.state.rawValue), Ansichten \(webApp.webViews.count)")
+            if ready || second % 20 == 5 { shot("home-3-start-\(second)") }
+            if ready { break }
+        }
         introduction(webApp, steps: 2)
         writeMessage(webApp, "home")
         sections(webApp, "home")

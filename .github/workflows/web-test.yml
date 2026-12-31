@@ -15,14 +15,20 @@ concurrency:
 
 jobs:
   iphone:
-    runs-on: macos-15-intel # separate pool, the arm64 one had no free machines
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+        test: [test1Safari, test2HomeScreen]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Build the test
         run: |
-          brew install xcodegen
-          cd tests/iphone && xcodegen generate
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.44.1/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          cd tests/iphone && "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
           UDID=$(xcrun simctl list devices available | grep -m1 -E 'iPhone 1[5-9]' | grep -oE '[0-9A-F-]{36}')
           echo "UDID=$UDID" >> "$GITHUB_ENV"
           defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
@@ -35,7 +41,7 @@ jobs:
           cd tests/iphone
           set -o pipefail
           xcodebuild test-without-building -project OSCheck.xcodeproj -scheme OSCheck -destination "id=$UDID" -derivedDataPath build \
-            -test-timeouts-enabled YES -maximum-test-execution-time-allowance 600 | tee log.txt | grep -E "PRÜFUNG|SICHTBAR|error:|Test Case|Executed|TEST "
+            -only-testing:OSCheckUITests/OSCheckUITests/${{ matrix.test }} -test-timeouts-enabled YES -maximum-test-execution-time-allowance 600 | tee log.txt | grep -E "PRÜFUNG|SICHTBAR|error:|Test Case|Executed|TEST "
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: iphone, path: /tmp/os-bilder }
+        with: { name: "${{ matrix.test }}-${{ matrix.runner }}", path: /tmp/os-bilder }

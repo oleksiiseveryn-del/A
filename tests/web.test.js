@@ -23,7 +23,7 @@ const test = (name, fn) => tests.push([name, fn]);
 let browser, base;
 
 // Opens the app with stored data; links to other apps are recorded instead of followed.
-async function open(stored = {}, options = {}) {
+async function open(stored = {}, { standalone = false, ...options } = {}) {
   const context = await browser.newContext({ ...devices["iPhone 13"], locale: "de-DE", timezoneId: "Europe/Berlin", serviceWorkers: "block", ...options });
   if (engine === "chromium") await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: base });
   await context.route(/^https:\/\/(claude\.ai|meet\.|calendar\.google|t\.me|ig\.me|m\.me)/, (r) => r.fulfill({ status: 200, contentType: "text/html", body: "ok" }));
@@ -39,6 +39,7 @@ async function open(stored = {}, options = {}) {
     sessionStorage.setItem("seeded", "1");
     for (const [k, v] of Object.entries(data)) localStorage.setItem("um." + k, JSON.stringify(v));
   }, stored);
+  if (standalone) await page.addInitScript(() => Object.defineProperty(Navigator.prototype, "standalone", { get: () => true, configurable: true }));
   await page.goto(base);
   await page.evaluate(() => { window.opened = []; window.launch = (href) => window.opened.push(href); });
   return page;
@@ -305,6 +306,21 @@ test("Diktat ohne Spracherkennung führt zur Tastatur", async () => {
   await page.click("#btn-mic");
   assert.match(await toastText(page), /iPhone-Tastatur/);
   assert.equal(await page.evaluate(() => document.activeElement.id), "draft");
+  return page;
+});
+
+test("Start vom Home-Bildschirm: Einführung ohne Installationshinweis, Diktat über die Tastatur", async () => {
+  const page = await open({ contacts: [PETER] }, { standalone: true });
+  assert.equal(await page.locator(".ob-dots span").count(), 2);
+  while (await page.$("#ob-next")) await page.click("#ob-next");
+  assert.equal(await page.locator("[data-go=install]").count(), 0);
+  await tab(page, "contacts");
+  await page.click("[data-do=chat]");
+  await page.click("#btn-mic");
+  assert.match(await toastText(page), /iPhone-Tastatur/);
+  await page.fill("#draft", "Hallo");
+  await page.click("#btn-send");
+  assert.match(await opened(page), /^whatsapp:/);
   return page;
 });
 
