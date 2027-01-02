@@ -1,0 +1,47 @@
+name: Web-App im iPhone-Simulator prüfen
+
+# Uses the app with real touches in Safari and from the home screen of an iPhone simulator.
+on:
+  push:
+    paths: ["web/**", "tests/iphone/**", ".github/workflows/web-test.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iphone
+  cancel-in-progress: true
+
+jobs:
+  iphone:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15]
+        test: [test1Safari, test2HomeScreen]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the test
+        run: |
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.44.1/xcodegen.zip -o "$RUNNER_TEMP/xcodegen.zip"
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          cd tests/iphone && "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
+          UDID=$(xcrun simctl list devices available | grep -m1 -E 'iPhone 1[5-9]' | grep -oE '[0-9A-F-]{36}')
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+          xcrun simctl boot "$UDID"
+          xcodebuild build-for-testing -project OSCheck.xcodeproj -scheme OSCheck -destination "id=$UDID" -derivedDataPath build -quiet
+          xcrun simctl bootstatus "$UDID" -b
+      - name: Use the app
+        run: |
+          (cd web && python3 -m http.server 8765 >/dev/null 2>&1 &)
+          cd tests/iphone
+          set -o pipefail
+          xcodebuild test-without-building -project OSCheck.xcodeproj -scheme OSCheck -destination "id=$UDID" -derivedDataPath build \
+            -only-testing:OSCheckUITests/OSCheckUITests/${{ matrix.test }} -test-timeouts-enabled YES -maximum-test-execution-time-allowance 600 | tee log.txt | grep -E "PRÜFUNG|SICHTBAR|error:|Test Case|Executed|TEST "
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "${{ matrix.test }}-${{ matrix.runner }}", path: /tmp/os-bilder }

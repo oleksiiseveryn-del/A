@@ -1,0 +1,58 @@
+name: Web-App veröffentlichen
+
+# Publishes the app to GitHub Pages: https://oleksiiseveryn-del.github.io/A/
+# (index.html at the root forwards to web/, where the PWA lives).
+# Only a version that passes the tests in Apple's browser engine goes online.
+on:
+  push:
+    branches: [main, claude/unified-messenger-iphone-app-67g1uc]
+    paths: ["web/**", "tests/web.test.js", "telegram/**", "index.html", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  webkit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm install --no-save playwright@1.63.0 && npx playwright install --with-deps webkit
+      - name: Telegram connection, and check that web/telegram.js was built from telegram/
+        run: cd telegram && npm ci && npm test && npm run build && git diff --exit-code ../web
+      - run: node tests/web.test.js webkit bilder
+      - name: Real Telegram servers (may be unreachable, so it does not stop the release)
+        continue-on-error: true
+        run: node tests/web.test.js webkit live
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: webkit, path: bilder }
+
+  deploy:
+    needs: webkit
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/configure-pages@v5
+      - name: Collect site files
+        run: |
+          mkdir -p _site
+          cp index.html .nojekyll _site/
+          cp -r web _site/web
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4
