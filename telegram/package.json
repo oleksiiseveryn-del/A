@@ -1,0 +1,17 @@
+{
+  "name": "os-telegram",
+  "private": true,
+  "description": "Telegram connection of OS, bundled into web/telegram.js",
+  "type": "module",
+  "scripts": {
+    "build": "esbuild telegram.js --bundle --minify --format=esm --target=safari16 --legal-comments=none --outfile=../web/telegram.js && cp node_modules/@mtcute/wasm/mtcute.wasm ../web/mtcute.wasm",
+    "test": "esbuild telegram.test.js --bundle --platform=node --format=esm --alias:vitest=./no-vitest.js --log-level=error --outfile=build/telegram.test.mjs && node --test --test-force-exit --test-timeout=8000 build/telegram.test.mjs"
+  },
+  "dependencies": {
+    "@mtcute/web": "0.32.9"
+  },
+  "devDependencies": {
+    "@mtcute/test": "^0.32.9",
+    "esbuild": "0.28.1"
+  }
+}

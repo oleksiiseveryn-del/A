@@ -6,3 +6,4 @@ DerivedData/
 UniMessenger/Info.plist
 node_modules/
 bilder/
+telegram/build/

@@ -6,9 +6,9 @@ const http = require("http"), fs = require("fs"), path = require("path"), assert
 const { AsyncLocalStorage } = require("async_hooks");
 const running = new AsyncLocalStorage();
 const engine = process.argv[2] || "chromium";
-const shots = process.argv[3];
+const shots = process.argv[3] === "live" ? null : process.argv[3];
 const root = path.join(__dirname, "..", "web");
-const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".json": "application/json", ".png": "image/png" };
+const TYPES = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".json": "application/json", ".png": "image/png", ".wasm": "application/wasm" };
 const TOKEN = "123456789:" + "A".repeat(35);
 
 const server = http.createServer((req, res) => {
@@ -18,8 +18,10 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(file).pipe(res);
 });
 
+// "live" asks the real Telegram servers, with made-up keys that they must refuse.
+const live = process.argv.includes("live");
 const tests = [];
-const test = (name, fn) => tests.push([name, fn]);
+const test = (name, fn, real = false) => { if (real === live) tests.push([name, fn]); };
 let browser, base;
 
 // Opens the app with stored data; links to other apps are recorded instead of followed.
@@ -81,7 +83,7 @@ test("Kontakt anlegen und über WhatsApp schreiben", async () => {
   await snap(page, "03-chat-neu");
   await page.click("#btn-send");
   assert.equal(await opened(page), "whatsapp://send?phone=491711234567&text=" + encodeURIComponent("Guten Tag & bis Freitag, 7:00 Uhr?\nGruß"));
-  assert.match(await page.textContent(".bubble.out .when"), /an WhatsApp übergeben/);
+  assert.match(await page.textContent(".bubble.out .when"), /an WhatsApp/);
   assert.equal(await page.inputValue("#draft"), "");
   return page;
 });
@@ -202,7 +204,9 @@ test("Telegram-Bot: verbinden, empfangen, antworten, Foto senden, Chat löschen"
     route.fulfill({ status: wrong ? 401 : 200, headers: { "access-control-allow-origin": "*" }, contentType: "application/json",
       body: JSON.stringify(wrong ? { ok: false, description: "Unauthorized" } : { ok: true, result }) });
   });
-  await page.click("[data-go=bot]");
+  await tab(page, "settings");
+  await page.click("#go-accounts");
+  await page.click("[data-add=telegramBot]");
   await page.fill("#f-secret", "falsch");
   await page.click("#btn-save");
   assert.match(await toastText(page), /kein Bot-Token/);
@@ -216,7 +220,7 @@ test("Telegram-Bot: verbinden, empfangen, antworten, Foto senden, Chat löschen"
   await page.click("#btn-send");
   await page.waitForSelector(".bubble.out");
   assert.match(calls.find(([m]) => m === "sendMessage")[1], /chat_id=77&text=Gerne/);
-  assert.doesNotMatch(await page.textContent(".bubble.out"), /übergeben/);
+  assert.doesNotMatch(await page.textContent(".bubble.out"), /an Telegram/);
   await page.setInputFiles("#pick-photos", { name: "keller.png", mimeType: "image/png", buffer: fs.readFileSync(path.join(root, "icons/icon-192.png")) });
   await page.click("#btn-send");
   await page.waitForSelector(".bubble.out .att-img img");
@@ -227,6 +231,141 @@ test("Telegram-Bot: verbinden, empfangen, antworten, Foto senden, Chat löschen"
   await page.click("[data-act=delete]");
   await page.waitForSelector("#tabbar", { state: "visible" });
   assert.equal((await stored(page, "conversations")).length, 0);
+  return page;
+});
+
+// Stands in for web/telegram.js, which telegram/telegram.test.js checks with Telegram's own formats.
+const FAKE_TELEGRAM = `export async function createTelegram(o) {
+  const log = (window.tg = { ...o, calls: [], logged: localStorage.tgLogged === "1" });
+  const m = (id, n, text, out, extra) => ({ id: id + "-" + n, senderName: out ? "Ich" : "Peter Muster", text, attachment: null, date: Date.now() - 1e6 + n * 1000, isOutgoing: !!out, ...extra });
+  const chat = (id, title, phone, messages, more) => ({ remoteID: id, platform: "telegram", title, phone, isGroup: id[0] === "-", messages, ...more });
+  log.m = m; log.chat = chat;
+  const call = (name, fn) => async (...a) => { log.calls.push([name, ...a.map((x) => x instanceof File ? x.name : x)]); return fn(...a); };
+  const bad = (text, code) => { throw Object.assign(new Error(text), { code }); };
+  return {
+    me: call("me", () => log.logged ? { id: 1, name: "Oleksii Severyn", phone: "+49170" } : null),
+    sendCode: call("sendCode", () => ({ hash: "h1", how: "app", length: 5 })),
+    signIn: call("signIn", (p, h, c) => c === "12345" ? false : bad("Der Code stimmt nicht.", "PHONE_CODE_INVALID")),
+    password: call("password", (p) => { if (p !== "geheim") bad("Das Passwort stimmt nicht."); log.logged = true; localStorage.tgLogged = "1"; }),
+    listen: call("listen", () => {}),
+    chats: call("chats", () => [chat("2", "Peter Muster", "+491711234567", [m("2", 5, "Wann kommt der Estrich?")], { unreadExact: 2, muted: false }), chat("-9", "Baustelle Harburg", "", [m("-9", 3, "Gerüst steht")], { unreadExact: 7, muted: true })]),
+    history: call("history", (id) => id === "2" ? [m("2", 3, "Guten Tag"), m("2", 4, "", false, { attachment: { kind: "image", name: "Foto.jpg", mime: "image/png", size: 99, src: { type: "tg", key: "k", chat: "2", message: 4 } } }), m("2", 5, "Wann kommt der Estrich?")] : []),
+    find: call("find", (phone) => phone === "+491721112223" ? chat("3", "Eva", "", []) : bad("Diese Person ist nicht bei Telegram oder hat ihre Nummer verborgen.")),
+    send: call("send", (id, text) => m(id, 100 + log.calls.length, text, true, { date: Date.now() })),
+    sendFile: call("sendFile", (id) => id + "-200"),
+    download: call("download", async () => (await fetch("icons/icon-192.png")).blob()),
+    read: call("read", () => {}), logout: call("logout", () => {}), close() {},
+  };
+}`;
+const openTelegram = async (data, options) => {
+  const page = await open(data, options);
+  await page.context().route("**/telegram.js", (r) => r.fulfill({ contentType: "text/javascript", body: FAKE_TELEGRAM }));
+  return page;
+};
+const TG = { ...ready, accounts: [{ id: "tg", kind: "telegram", name: "Telegram", username: "Oleksii Severyn", enabled: true }], "secret.tg": { apiId: 1, apiHash: "a" } };
+const calls = (page, name) => page.evaluate((n) => window.tg.calls.filter((c) => c[0] === n), name);
+
+test("Telegram verbinden: Zugang, Nummer, Code, Passwort, auch nach dem Wechsel der App", async () => {
+  const page = await openTelegram({ ...ready, contacts: [PETER] });
+  await page.click("[data-go=telegram]");
+  await snap(page, "20-tg-zugang");
+  await page.fill("#tg-id", " 12345678 ");
+  await page.fill("#tg-hash", "abc");
+  await page.click("#tg-next");
+  assert.match(await toastText(page), /32 Zeichen/);
+  await page.fill("#tg-hash", "0123456789ABCDEF0123456789abcdef");
+  await page.click("#tg-next");
+  await page.fill("#tg-phone", "0170 7654321");
+  await snap(page, "21-tg-nummer");
+  await page.click("#tg-next");
+  await page.waitForSelector("#tg-code");
+  assert.deepEqual((await calls(page, "sendCode"))[0], ["sendCode", "+491707654321"]);
+  await page.reload(); // iOS removed OS from memory while the code was read
+  await page.waitForSelector("#tg-code");
+  await snap(page, "22-tg-code");
+  await page.fill("#tg-code", "99999");
+  await page.click("#tg-next");
+  await page.waitForFunction(() => /stimmt nicht/.test(document.querySelector("#toast").textContent));
+  await page.fill("#tg-code", "12345");
+  await page.click("#tg-next");
+  await page.fill("#tg-pass", "geheim");
+  await page.click("#tg-next");
+  await page.waitForSelector("text=Wann kommt der Estrich?");
+  assert.equal(await page.textContent("#unread-badge"), "2"); // the muted group does not count
+  assert.equal(await page.evaluate(() => localStorage.getItem("um.telegramLogin")), null);
+  await snap(page, "23-tg-chats");
+  return page;
+});
+
+test("Telegram: sofort senden, live empfangen, Verlauf, Foto, gelesen", async () => {
+  const page = await openTelegram({ ...TG, contacts: [PETER] });
+  await page.evaluate(() => { localStorage.tgLogged = "1"; });
+  await page.reload();
+  await page.evaluate(() => { window.opened = []; window.launch = (href) => window.opened.push(href); });
+  await page.click("text=Wann kommt der Estrich?");
+  await page.waitForSelector(".att-img img");
+  assert.deepEqual(await page.locator(".bubble .txt").allTextContents(), ["Guten Tag", "Wann kommt der Estrich?"]);
+  assert.deepEqual((await calls(page, "read"))[0], ["read", "2"]);
+  await page.fill("#draft", "Am Dienstag um 7 Uhr.");
+  await page.click("#btn-send");
+  await page.waitForSelector(".bubble.out");
+  assert.deepEqual(await calls(page, "send"), [["send", "2", "Am Dienstag um 7 Uhr."]]);
+  assert.equal(await page.evaluate(() => window.opened.length), 0);
+  await page.evaluate(() => tg.onChat({ ...tg.chat("2", "Peter Muster", "+491711234567", [tg.m("2", 900, "Danke, passt!", false, { date: Date.now() })]), fresh: true }));
+  await page.waitForSelector("text=Danke, passt!");
+  assert.equal((await calls(page, "read")).length, 2);
+  await page.evaluate(() => { tg.onEdit(tg.chat("2", "Peter Muster", "", [tg.m("2", 900, "Danke, passt sehr gut!")])); });
+  await page.waitForSelector("text=Danke, passt sehr gut!");
+  await snap(page, "24-tg-chat");
+  await page.evaluate(() => tg.onDelete([900], null));
+  await page.waitForFunction(() => !document.querySelector("#messages").textContent.includes("passt sehr gut"));
+  await page.setInputFiles("#pick-files", { name: "Plan.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF") });
+  await page.click("#btn-send");
+  await page.waitForSelector(".bubble.out .att-file");
+  assert.deepEqual((await calls(page, "sendFile"))[0], ["sendFile", "2", "Plan.pdf"]);
+  await page.click("#btn-back");
+  await page.evaluate(() => tg.onChat({ ...tg.chat("2", "Peter Muster", "+491711234567", [tg.m("2", 901, "Noch eine Frage", false, { date: Date.now() })]), fresh: true }));
+  await page.waitForFunction(() => document.querySelector("#unread-badge").textContent === "1");
+  return page;
+});
+
+test("Ein Kontakt, mehrere Wege: Wechsel zwischen Telegram und WhatsApp nimmt den Text mit", async () => {
+  const page = await openTelegram({ ...TG, contacts: [PETER, { id: "k2", name: "Eva", phone: "+491721112223" }, { id: "k3", name: "Ohne Telegram", phone: "+491739998887" }] });
+  await page.evaluate(() => { localStorage.tgLogged = "1"; });
+  await page.reload();
+  await page.evaluate(() => { window.opened = []; window.launch = (href) => window.opened.push(href); });
+  await page.waitForSelector("text=Wann kommt der Estrich?");
+  await tab(page, "contacts");
+  await page.click("[data-contact=k1] [data-do=chat]");
+  await page.fill("#draft", "Hallo Peter");
+  await page.click("[data-via=telegram]");
+  await page.waitForFunction(() => document.querySelector("#chat-sub").textContent === "Telegram");
+  assert.equal(await page.inputValue("#draft"), "Hallo Peter");
+  await page.click("[data-via=whatsapp]");
+  await page.waitForFunction(() => /WhatsApp/.test(document.querySelector("#chat-sub").textContent));
+  assert.equal(await page.inputValue("#draft"), "Hallo Peter");
+  await page.click("#btn-send");
+  assert.match(await opened(page), /^whatsapp:.*Hallo%20Peter$/);
+  await page.click("#btn-back");
+  await tab(page, "contacts");
+  await page.click("[data-contact=k2]");
+  await page.click("[data-channel=telegram]");
+  await page.fill("#draft", "Hallo Eva");
+  await page.click("#btn-send");
+  await page.waitForSelector(".bubble.out");
+  assert.deepEqual((await calls(page, "send")).at(-1), ["send", "3", "Hallo Eva"]);
+  await page.click("#btn-back");
+  await tab(page, "contacts");
+  await page.click("[data-contact=k3]");
+  await page.click("[data-channel=telegram]");
+  await page.waitForFunction(() => /nicht bei Telegram/.test(document.querySelector("#toast").textContent));
+  await tab(page, "settings");
+  await page.click("#go-accounts");
+  await snap(page, "25-messenger");
+  await page.click("[data-edit=tg]");
+  await page.click("#tg-logout");
+  assert.equal((await stored(page, "accounts")).some((a) => a.kind === "telegram"), false);
+  assert.equal((await calls(page, "logout")).length, 1);
   return page;
 });
 
@@ -345,6 +484,20 @@ test("Alle Bereiche passen auf kleine und große iPhones", async () => {
   }
   return page;
 });
+
+test("Echte Verbindung zu Telegram: Schlüsselaustausch und Antwort des Servers", async () => {
+  const page = await open(ready);
+  await page.click("[data-go=telegram]");
+  await page.fill("#tg-id", "99999999");
+  await page.fill("#tg-hash", "0123456789abcdef0123456789abcdef");
+  await page.click("#tg-next");
+  await page.fill("#tg-phone", "0170 0000000");
+  await page.click("#tg-next");
+  await page.waitForFunction(() => document.querySelector("#toast").textContent, null, { timeout: 45000 });
+  assert.match(await toastText(page), /api_id oder api_hash stimmen nicht/);
+  await page.waitForSelector("#tg-id");
+  return page;
+}, true);
 
 (async () => {
   await new Promise((r) => server.listen(0, r));

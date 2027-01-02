@@ -1,7 +1,7 @@
 "use strict";
 // OS Web (PWA): runs in Safari and from the iPhone home screen. All data stays on this device.
 
-const APP_VERSION = "2026.12.31-3";
+const APP_VERSION = "2027.01.02-1";
 const INTRO_VERSION = 3; // raise to show the introduction again
 
 // ---------------------------------------------------------------------------
@@ -262,7 +262,7 @@ const BRIDGES = [
 ];
 const PRIORITY_LABEL = { urgent: "Dringend", normal: "Normal", low: "Niedrig" };
 const PHONE_ID = "phone"; // built-in account: messages go out through the apps on this iPhone
-const ACCOUNT_KINDS = { phone: "Über das iPhone", matrix: "Eigener Server", telegramBot: "Telegram-Bot" };
+const ACCOUNT_KINDS = { phone: "Über das iPhone", telegram: "Telegram", matrix: "Eigener Server", telegramBot: "Telegram-Bot" };
 const TONES = { professional: "Professionell", friendly: "Freundlich", short: "Kurz & knapp", formal: "Förmlich (Sie)" };
 const LANGUAGES = { matchSender: "Wie der Absender", german: "Deutsch", english: "Englisch", ukrainian: "Ukrainisch" };
 const MODELS = { "claude-opus-5": "Claude Opus 5 (beste Qualität)", "claude-sonnet-5": "Claude Sonnet 5 (schneller, günstiger)" };
@@ -312,7 +312,7 @@ function prepareState() {
     state.conversations = state.conversations.filter((c) => !examples.has(c.accountID));
     state.briefing = null;
   }
-  state.accounts = state.accounts.filter((a) => a.kind === "matrix" || a.kind === "telegramBot");
+  state.accounts = state.accounts.filter((a) => ["telegram", "matrix", "telegramBot"].includes(a.kind));
   state.accounts.unshift({ id: PHONE_ID, kind: "phone", name: ACCOUNT_KINDS.phone, enabled: true });
   for (const k of state.contacts) k.id ??= uuid();
 }
@@ -623,6 +623,145 @@ function telegramConnector(account) {
 }
 
 // ---------------------------------------------------------------------------
+// The user's own Telegram account: sends and receives directly in OS (telegram.js)
+// ---------------------------------------------------------------------------
+
+const TELEGRAM_CAP = 80; // messages kept per chat; older ones stay in Telegram
+const telegramAccount = () => state.accounts.find((a) => a.kind === "telegram" && a.enabled);
+const telegramClients = new Map(); // accountID -> promise of the client, shared by login and connector
+
+function telegramClient(account) {
+  if (!telegramClients.has(account.id)) {
+    const keys = store.get(secretKey(account.id), null);
+    if (!keys?.apiId) return Promise.reject(new Error("Bitte neu anmelden: Mehr, Messenger verbinden, Telegram."));
+    const opening = import("./telegram.js")
+      .catch(() => { throw new Error("Telegram konnte nicht geladen werden. Bitte die Internetverbindung prüfen."); })
+      .then((module) => module.createTelegram({ ...keys, session: account.id, wasm: new URL("mtcute.wasm", location.href).href, ...telegramEvents(account.id) }));
+    opening.catch(() => telegramClients.delete(account.id));
+    telegramClients.set(account.id, opening);
+  }
+  return telegramClients.get(account.id);
+}
+
+async function closeTelegram(accountID, logout = false) {
+  const opening = telegramClients.get(accountID);
+  telegramClients.delete(accountID);
+  const tg = await opening?.catch(() => null);
+  if (logout) await tg?.logout().catch(() => {});
+  await tg?.close();
+}
+
+// Everything Telegram reports while OS is open.
+function telegramEvents(accountID) {
+  const find = (remoteID) => state.conversations.find((c) => c.accountID === accountID && c.remoteID === remoteID);
+  const active = () => state.accounts.some((a) => a.id === accountID);
+  const isOpen = (c) => c && ui.chatID === convID(c) && document.visibilityState === "visible";
+  const changed = () => { sortConversations(); save(); view.update(); updateBadge(); };
+  return {
+    onChat({ fresh, ...chat }) {
+      if (!active()) return;
+      const c = find(chat.remoteID);
+      if (c?.messages.some((m) => m.id === chat.messages[0].id)) return;
+      const update = { accountID, ...chat, cap: TELEGRAM_CAP, unreadExact: !fresh || isOpen(c) ? 0 : (c?.unreadCount || 0) + 1 };
+      const { incoming } = merge(update);
+      if (fresh && isOpen(c)) markRead(convID(c));
+      changed();
+      if (incoming && state.autoTriage) triage([convID(update)]);
+    },
+    onEdit(chat) {
+      const m = find(chat.remoteID)?.messages.find((x) => x.id === chat.messages[0]?.id);
+      if (m) { m.text = chat.messages[0].text; changed(); }
+    },
+    // Private chats and small groups share one numbering, large groups have their own.
+    onDelete(ids, channelID) {
+      for (const c of state.conversations) {
+        if (c.accountID !== accountID || (channelID ? !c.remoteID.endsWith(channelID.replace(/^-100/, "")) : c.remoteID.startsWith("-100"))) continue;
+        c.messages = c.messages.filter((m) => !ids.includes(Number(m.id.split("-").pop())));
+      }
+      changed();
+    },
+    onRead(remoteID) { const c = find(remoteID); if (c?.unreadCount) { c.unreadCount = 0; changed(); } },
+  };
+}
+
+function telegramAccountConnector(account) {
+  let synced = 0, connecting = null;
+  const client = () => telegramClient(account);
+  return {
+    connect() {
+      connecting ||= (async () => {
+        const tg = await client();
+        const me = await tg.me();
+        if (!me) throw new Error("Telegram hat OS abgemeldet. Bitte neu anmelden.");
+        await tg.listen();
+        return me;
+      })().finally(() => { connecting = null; });
+      return connecting;
+    },
+    // New messages arrive on their own; the list is compared after a pause or every few minutes.
+    async fetchUpdates() {
+      if (Date.now() - synced < 5 * 60000) return [];
+      const list = await (await client()).chats();
+      synced = Date.now();
+      return list.map((chat) => ({ accountID: account.id, ...chat, cap: TELEGRAM_CAP }));
+    },
+    sleep() { synced = 0; },
+    async history(c) { return (await client()).history(c.remoteID); },
+    async find(phone) { return { accountID: account.id, unreadExact: 0, cap: TELEGRAM_CAP, ...await (await client()).find(phone) }; },
+    async send(text, c) { return (await client()).send(c.remoteID, text); },
+    async sendFile(file, c) { return (await client()).sendFile(c.remoteID, file); },
+    async download(att) { return (await client()).download(att.src, att.mime); },
+    async markRead(c) { await (await client()).read(c.remoteID).catch(() => {}); },
+  };
+}
+
+// The Telegram chat with a contact, found through the phone number.
+async function telegramChat(k) {
+  const account = telegramAccount(), phone = normalizePhone(k.phone);
+  const find = () => state.conversations.find((c) => c.accountID === account.id && c.phone === phone);
+  if (!find()) {
+    const entry = connectorFor(account);
+    if (!entry.connected) { await entry.connector.connect(); entry.connected = true; }
+    const found = await entry.connector.find(phone);
+    delete state.deletedChats[convID(found)];
+    merge({ ...found, phone });
+    sortConversations();
+    save();
+  }
+  return find();
+}
+
+async function openTelegramChat(k, draft) {
+  closeSheet();
+  try {
+    const c = await telegramChat(k);
+    if (draft) c.draft = draft;
+    c.isArchived = false;
+    save();
+    if (!ui.chatID) { ui.tab = "inbox"; render(); }
+    openChat(convID(c));
+  } catch (error) { toast(error.message); }
+}
+
+// Loads the latest messages of an opened chat from the service.
+async function loadHistory(c) {
+  const account = state.accounts.find((a) => a.id === c.accountID);
+  const entry = account && connectorFor(account);
+  if (!entry?.connector.history) return;
+  try {
+    if (!entry.connected) { await entry.connector.connect(); entry.connected = true; }
+    const started = Date.now();
+    const list = await entry.connector.history(c);
+    const ids = new Set(list.map((m) => m.id));
+    // The service is right about its time span: drop what was deleted there, keep older and just sent messages.
+    const keep = (test) => c.messages.filter((m) => !ids.has(m.id) && test(m.date));
+    c.messages = [...keep((date) => date < (list[0]?.date ?? 0)), ...list, ...keep((date) => date >= started - 1000)].slice(-TELEGRAM_CAP);
+    save();
+    if (ui.chatID === convID(c)) fillMessages();
+  } catch (error) { if (ui.chatID === convID(c)) toast(error.message); }
+}
+
+// ---------------------------------------------------------------------------
 // Hub: merges all connectors into one inbox
 // ---------------------------------------------------------------------------
 
@@ -632,7 +771,7 @@ function connectorFor(account) {
   const key = JSON.stringify(account);
   let entry = connectors.get(account.id);
   if (!entry || entry.key !== key) {
-    const make = { matrix: matrixConnector, telegramBot: telegramConnector, phone: phoneConnector }[account.kind];
+    const make = { telegram: telegramAccountConnector, matrix: matrixConnector, telegramBot: telegramConnector, phone: phoneConnector }[account.kind];
     entry = { key, connector: make(account), connected: false };
     connectors.set(account.id, entry);
   }
@@ -644,8 +783,11 @@ function resetConnection(accountID) {
 }
 
 // Returns { changed, incoming }: whether anything stored changed / new incoming messages arrived.
-function merge(update) {
+// unreadExact: the service itself counts unread messages (Telegram), also downwards.
+function merge({ unreadExact, cap, ...update }) {
   const id = convID(update);
+  const exact = unreadExact !== undefined;
+  if (exact) update.unreadCount = unreadExact;
   const deletedAt = state.deletedChats[id];
   if (deletedAt) {
     // A deleted chat only comes back when something new arrives after the deletion.
@@ -657,22 +799,26 @@ function merge(update) {
   const existing = state.conversations.find((c) => convID(c) === id);
   if (!existing) {
     state.conversations.push({ isPinned: false, isArchived: false, priority: null, aiSummary: null, ...update });
-    return { changed: true, incoming: update.messages.some((m) => !m.isOutgoing) };
+    return { changed: true, incoming: update.messages.some((m) => !m.isOutgoing) && update.unreadCount > 0 };
   }
+  const stamp = () => JSON.stringify([existing.title, existing.platform, existing.unreadCount, existing.isArchived, existing.muted, existing.phone]);
+  const before = stamp();
   const known = new Set(existing.messages.map((m) => m.id));
   const fresh = update.messages.filter((m) => !known.has(m.id));
-  const before = [existing.title, existing.platform, existing.unreadCount, existing.isArchived].join("\u0000");
   if (fresh.length) {
     existing.messages.push(...fresh);
     existing.messages.sort((a, b) => a.date - b.date);
+    if (cap && existing.messages.length > cap) existing.messages.splice(0, existing.messages.length - cap);
   }
   existing.title = update.title;
   existing.platform = update.platform;
-  if (update.unreadCount > 0) existing.unreadCount = Math.max(existing.unreadCount, update.unreadCount);
-  const incoming = fresh.some((m) => !m.isOutgoing);
+  if (update.phone) existing.phone = update.phone;
+  if (update.muted !== undefined) existing.muted = update.muted;
+  if (exact) existing.unreadCount = update.unreadCount;
+  else if (update.unreadCount > 0) existing.unreadCount = Math.max(existing.unreadCount, update.unreadCount);
+  const incoming = fresh.some((m) => !m.isOutgoing) && existing.unreadCount > 0;
   if (incoming) existing.isArchived = false;
-  const after = [existing.title, existing.platform, existing.unreadCount, existing.isArchived].join("\u0000");
-  return { changed: fresh.length > 0 || before !== after, incoming };
+  return { changed: fresh.length > 0 || before !== stamp(), incoming };
 }
 
 function sortConversations() {
@@ -815,7 +961,9 @@ const channelsFor = (k) => Object.keys(CHANNELS).filter((id) => CHANNELS[id].rea
 const isPhoneChat = (c) => c?.accountID === PHONE_ID;
 
 // The contact behind a phone chat; the copy in the chat survives deleting the contact.
-const contactOf = (c) => (isPhoneChat(c) ? state.contacts.find((k) => k.id === c.remoteID) || c.contact : null);
+// For a Telegram chat it is the contact with the same number, or the bare name and number.
+const contactOf = (c) => (isPhoneChat(c) ? state.contacts.find((k) => k.id === c.remoteID) || c.contact
+  : c?.phone ? state.contacts.find((k) => k.phone === c.phone) || { name: c.title, phone: c.phone } : null);
 
 function phoneConnector() {
   return {
@@ -881,6 +1029,7 @@ async function shareToApp(c, list, text) {
 }
 
 function ensureContactChat(k, channel) {
+  if (!k.id) k = upsertContact(k);
   const id = `${PHONE_ID}|${k.id}`;
   let c = state.conversations.find((x) => convID(x) === id);
   if (!c) {
@@ -901,6 +1050,7 @@ function ensureContactChat(k, channel) {
 
 function openContactChat(k, { channel, draft } = {}) {
   if (!channelsFor(k).length) { toast("Bitte zuerst Telefonnummer oder E-Mail eintragen."); return contactEditor(k); }
+  if (channel === "telegram" && telegramAccount()) return openTelegramChat(k, draft);
   const c = ensureContactChat(k, channel);
   if (draft) c.draft = draft;
   closeSheet();
@@ -1360,7 +1510,8 @@ function editNote() {
 // Removes a chat from OS. It reappears only if the contact writes again.
 function deleteChat(id) {
   const c = state.conversations.find((x) => convID(x) === id);
-  const effect = isPhoneChat(c) ? "In WhatsApp und den anderen Apps ändert sich nichts." : "Schreibt der Kontakt erneut, erscheint der Chat wieder.";
+  const effect = isPhoneChat(c) ? "In WhatsApp und den anderen Apps ändert sich nichts."
+    : c?.accountID === telegramAccount()?.id ? "In Telegram bleibt der Chat erhalten. Kommt eine neue Nachricht, erscheint er hier wieder." : "Schreibt der Kontakt erneut, erscheint der Chat wieder.";
   if (!c || !confirm(`Chat „${c.title}“ aus OS löschen?\n\n${effect}`)) return false;
   state.conversations = state.conversations.filter((x) => x !== c);
   if (!isPhoneChat(c)) state.deletedChats[id] = Math.max(Date.now(), lastActivity(c));
@@ -1596,7 +1747,7 @@ function contactSheet(k) {
     <div class="group">
       <button class="btn-row line" data-ka="invite">${icon("share")}<span>Einladung mit meinen Kontaktdaten schreiben</span></button>
       <button class="btn-row line" data-ka="vcf">${icon("users")}<span>In iPhone-Kontakte sichern</span></button>
-      <button class="btn-row line danger" data-ka="delete">${icon("trash")}<span>Kontakt löschen</span></button>
+      ${k.id ? `<button class="btn-row line danger" data-ka="delete">${icon("trash")}<span>Kontakt löschen</span></button>` : ""}
     </div>`,
   (e) => {
     const channel = e.target.closest("[data-channel]")?.dataset.channel;
@@ -1652,8 +1803,8 @@ function contactEditor(k = {}, { thenChat = false } = {}) {
 
 // Chat partners from Telegram bot or Matrix that are not saved as contacts yet.
 function contactSuggestions() {
-  return state.conversations.filter((c) => !isPhoneChat(c) && !c.isArchived && !c.title.startsWith("!") && !/bot$/i.test(c.title)
-    && !state.contacts.some((k) => sameText(k.name, c.title))).slice(0, 5);
+  return state.conversations.filter((c) => !isPhoneChat(c) && !c.isGroup && !c.isArchived && !c.title.startsWith("!") && !/bot$/i.test(c.title)
+    && !state.contacts.some((k) => sameText(k.name, c.title) || (c.phone && k.phone === c.phone))).slice(0, 5);
 }
 
 function renderContacts() {
@@ -1672,7 +1823,7 @@ function renderContacts() {
   $("#c-search").addEventListener("input", (e) => { ui.contactSearch = e.target.value; fill(); });
   $("#c-list").addEventListener("click", (e) => {
     const sug = e.target.closest("[data-suggest]");
-    if (sug) { const c = state.conversations.find((x) => convID(x) === sug.dataset.suggest); return contactEditor({ name: c?.title, note: c?.note }); }
+    if (sug) { const c = state.conversations.find((x) => convID(x) === sug.dataset.suggest); return contactEditor({ name: c?.title, phone: c?.phone, note: c?.note }); }
     if (e.target.closest("#c-add-big")) return contactEditor();
     if (e.target.closest("#c-import-big")) return importContacts();
     const quick = e.target.closest("[data-quick]");
@@ -1815,7 +1966,7 @@ function renderCalls() {
 function chatMenu() {
   const c = currentChat();
   if (!c) return;
-  const known = contactOf(c) || state.contacts.find((k) => sameText(k.name, c.title));
+  const known = [contactOf(c)].find((k) => k?.id) || state.contacts.find((k) => sameText(k.name, c.title));
   const row = (act, name, label, cls = "") => `<button class="btn-row line ${cls}" data-act="${act}">${icon(name)}<span>${label}</span></button>`;
   openSheet(c.title, `
     <div class="group">
@@ -1843,7 +1994,7 @@ function chatMenu() {
     if (act === "archive") { c.isArchived = !c.isArchived; save(); history.back(); }
     if (act === "delete" && deleteChat(convID(c))) history.back();
     if (act === "read") readChat(c);
-    if (act === "contact") { if (known) contactSheet(known); else contactEditor({ name: c.title, note: c.note }); }
+    if (act === "contact") { if (known) contactSheet(known); else contactEditor({ name: c.title, phone: c.phone, note: c.note }); }
   });
 }
 
@@ -2011,8 +2162,9 @@ function callSheet({ k = null, c = null, audioOnly = false }) {
   const text = () => (when
     ? `Einladung zum ${audioOnly ? "Telefongespräch" : "Videogespräch"} mit ${own.ownerName} (${own.company}) am ${formatStart(when)}:\n${url}\nZum Termin den Link antippen, Namen eintippen und beitreten. Eine App ist nicht nötig.`
     : `${audioOnly ? "Anruf" : "Videoanruf"} von ${own.ownerName} (${own.company}) – bitte jetzt beitreten:\n${url}\nLink antippen, Namen eintippen und beitreten. Eine App ist nicht nötig.`);
-  const ways = contact ? channelsFor(contact).map((id) => `<button class="btn-row line" data-send="${id}">${channelDot(id)}<span>Per ${CHANNELS[id].name}</span></button>`)
-    : [`<button class="btn-row line" data-send="chat">${icon("chat")}<span>In diesen Chat</span></button>`];
+  const here = c && !isPhoneChat(c);
+  const ways = [...(here ? [`<button class="btn-row line" data-send="chat">${icon("chat")}<span>In diesen Chat</span></button>`] : []),
+    ...(contact ? channelsFor(contact).filter((id) => !here || id !== c.platform) : []).map((id) => `<button class="btn-row line" data-send="${id}">${channelDot(id)}<span>Per ${CHANNELS[id].name}</span></button>`)];
   const sheet = openSheet(title, `
     <div class="seg" role="group" aria-label="Art des Anrufs"><button data-kind="video" class="${audioOnly ? "" : "on"}">Video</button><button data-kind="audio" class="${audioOnly ? "on" : ""}">Nur Ton</button></div>
     <div class="step"><i>1</i><b>Link senden</b></div>
@@ -2059,8 +2211,9 @@ function callSheet({ k = null, c = null, audioOnly = false }) {
         if (navigator.share) await navigator.share({ text: text() });
         else { copyText(text()); toast("Einladung kopiert"); }
       } else if (id === "chat") await sendMessage(convID(c), text());
+      else if (id === "telegram" && telegramAccount()) await sendMessage(convID(await telegramChat(contact)), text());
       else handOver(ensureContactChat(contact, id), text());
-      way.dataset.done = id === "chat" ? "Gesendet" : id === "share" ? "Geteilt" : "Übergeben";
+      way.dataset.done = id === "chat" || (id === "telegram" && telegramAccount()) ? "Gesendet" : id === "share" ? "Geteilt" : "Übergeben";
       if (id === "chat") toast("Link gesendet");
       if (ui.chatID) fillMessages(true);
     } catch (error) { if (error.name !== "AbortError") toast(error.message); }
@@ -2208,7 +2361,7 @@ function avatar(c) {
 }
 
 function updateBadge() {
-  const unread = state.conversations.filter((c) => !c.isArchived).reduce((n, c) => n + c.unreadCount, 0);
+  const unread = state.conversations.filter((c) => !c.isArchived && !c.muted).reduce((n, c) => n + c.unreadCount, 0);
   const openTasks = state.tasks.filter((t) => !t.done).length;
   for (const [id, n] of [["#unread-badge", unread], ["#tasks-badge", openTasks]]) { $(id).hidden = !n; $(id).textContent = n; }
   // Number on the home-screen icon (iOS 16.4+ for installed web apps).
@@ -2259,6 +2412,8 @@ function renderInbox() {
     const go = e.target.closest("[data-go]")?.dataset.go;
     if (go === "new") return newChatSheet();
     if (go === "import") return importContacts();
+    if (go === "hidetip") { store.set("hideTelegramTip", true); return fillInbox(); }
+    if (go === "telegram") { ui.tab = "accounts"; ui.editing = newAccount("telegram"); return render(); }
     if (go === "bot") { ui.tab = "accounts"; ui.editing = newAccount("telegramBot"); return render(); }
     if (go === "accounts") { ui.tab = "accounts"; return render(); }
     if (go === "install") return installSheet();
@@ -2281,7 +2436,9 @@ function renderInbox() {
 
 function inboxNotices() {
   const problems = state.accounts.filter((a) => a.enabled && state.accountErrors[a.id]);
-  return (isIOS && !isStandalone ? `<button class="notice" data-go="install">${icon("import")}<span><b>OS auf den Home-Bildschirm legen</b>In Safari löscht das iPhone gespeicherte Daten nach 7 Tagen ohne Nutzung. Als App bleiben sie erhalten.</span></button>` : "")
+  const direct = !telegramAccount() && state.conversations.length && !store.get("hideTelegramTip", false);
+  return (direct ? `<div class="notice"><button class="notice-main" data-go="telegram">${icon("send")}<span><b>Telegram direkt in OS</b>Senden und empfangen ohne zweiten Tipp. Einmal anmelden, fertig.</span></button><button class="icon-btn" data-go="hidetip" aria-label="Ausblenden">${icon("close", "sm")}</button></div>` : "")
+    + (isIOS && !isStandalone ? `<button class="notice" data-go="install">${icon("import")}<span><b>OS auf den Home-Bildschirm legen</b>In Safari löscht das iPhone gespeicherte Daten nach 7 Tagen ohne Nutzung. Als App bleiben sie erhalten.</span></button>` : "")
     + problems.map((a) => `<button class="notice bad" data-go="accounts">${icon("alert")}<span><b>${esc(a.name)} ist nicht verbunden</b>${esc(state.accountErrors[a.id])}</span></button>`).join("");
 }
 
@@ -2305,7 +2462,7 @@ function fillInbox() {
         ${c.aiSummary ? `<div class="row-ai">${c.priority ? `<span class="tag ${c.priority}">${PRIORITY_LABEL[c.priority]}</span>` : ""}<span>${esc(c.aiSummary)}</span></div>` : ""}
         <div class="row-bottom">
           <div class="row-preview">${preview}</div>
-          ${c.unreadCount ? `<span class="count">${c.unreadCount}</span>` : ""}
+          ${c.unreadCount ? `<span class="count ${c.muted ? "quiet" : ""}">${c.unreadCount}</span>` : ""}
         </div>
         <div class="row-actions">
           ${c.unreadCount ? `<button class="mini" data-action="read" data-id="${esc(id)}">Gelesen</button>` : ""}
@@ -2321,8 +2478,8 @@ function fillInbox() {
       <button class="primary" data-go="new">Neue Nachricht</button>
       <button class="sheet-btn center" data-go="import">Kontakte vom iPhone importieren</button>
       <h3>Nachrichten direkt in OS empfangen</h3>
-      <p>Dafür brauchen Sie einen Telegram-Bot für die Firma. Kunden schreiben ihm, Sie antworten hier.</p>
-      <button class="sheet-btn center" data-go="bot">Telegram-Bot verbinden</button>
+      <p>Melden Sie sich einmal mit Ihrem Telegram-Konto an. Danach kommen alle Telegram-Chats hier an, und Ihre Antworten gehen sofort hinaus.</p>
+      <button class="sheet-btn center" data-go="telegram">Telegram verbinden</button>
     </div>`;
   $("#list").innerHTML = inboxNotices() + (rows || (state.conversations.length
     ? `<div class="empty"><p>${ui.search ? "Keine Treffer" : ui.filter === "archived" ? "Das Archiv ist leer" : "Hier ist nichts offen"}</p></div>` : start));
@@ -2349,6 +2506,7 @@ function openChat(id) {
   renderChat();
   markRead(id);
   const c = currentChat();
+  loadHistory(c);
   const cached = cachedSuggestions(c);
   if (cached) { chatUI.suggestions = cached; fillSuggestions(); }
   else if (lastMsg(c) && !lastMsg(c).isOutgoing && hasKey()) generate();
@@ -2390,6 +2548,9 @@ function renderChat() {
   const c = currentChat();
   if (!c) return closeChat();
   const phone = isPhoneChat(c), contact = contactOf(c);
+  // With an own Telegram account these messages have their own chat.
+  if (phone && c.platform === "telegram" && telegramAccount()) c.platform = channelsFor(contact).find((id) => id !== "telegram") || c.platform;
+  const ways = phone || (contact && c.accountID === telegramAccount()?.id) ? channelsFor(contact) : [];
   const menuRow = (attr, name, label) => `<button ${attr}>${icon(name)}${label}</button>`;
   screen.innerHTML = `
     <div class="header chat-head">
@@ -2432,7 +2593,7 @@ function renderChat() {
       <input type="file" id="pick-files" multiple hidden>
       <div class="emoji-panel" id="emoji-panel" hidden></div>
       <div class="pending" id="pending" hidden></div>
-      ${phone ? `<div class="channels" id="channels" role="group" aria-label="Senden über"></div>` : ""}
+      ${ways.length > 1 ? `<div class="channels" id="channels" role="group" aria-label="Senden über"></div>` : ""}
       <div class="composer">
         <button class="tool" id="btn-att" aria-label="Foto oder Dokument anhängen">${icon("plus")}</button>
         <div class="draft-wrap">
@@ -2457,14 +2618,24 @@ function renderChat() {
 
   const fillChannels = () => {
     const now = PLATFORMS[c.platform] || PLATFORMS.matrix;
-    $("#chat-sub").textContent = phone ? `Senden über ${CHANNELS[c.platform]?.name || now.name}` : c.platform === "telegram" ? "Telegram-Bot" : now.name;
+    $("#chat-sub").textContent = phone ? `über ${CHANNELS[c.platform]?.name || now.name}`
+      : state.accounts.find((a) => a.id === c.accountID)?.kind === "telegramBot" ? "Telegram-Bot" : c.isGroup ? `${now.name}-Gruppe` : now.name;
     $("#chat-sub").style.color = `color-mix(in srgb, ${now.color} 70%, var(--text))`;
-    if (phone) $("#channels").innerHTML = channelsFor(contact).map((id) => `<button data-via="${id}" class="${id === c.platform ? "on" : ""}" aria-pressed="${id === c.platform}">${channelDot(id)}${CHANNELS[id].name}</button>`).join("");
+    if ($("#channels")) $("#channels").innerHTML = ways.map((id) => `<button data-via="${id}" class="${id === c.platform ? "on" : ""}" aria-pressed="${id === c.platform}">${channelDot(id)}${CHANNELS[id].name}</button>`).join("");
+    const bar = $("#channels"), on = bar?.querySelector(".on");
+    if (on) bar.scrollLeft = on.offsetLeft - (bar.clientWidth - on.offsetWidth) / 2;
   };
   fillChannels();
   $("#channels")?.addEventListener("click", (e) => {
     const via = e.target.closest("[data-via]")?.dataset.via;
-    if (via) { c.platform = via; save(); fillChannels(); }
+    if (!via || via === c.platform) return;
+    // Direct chats and hand-over chats are separate: switch over and take the text along.
+    if (!phone || (via === "telegram" && telegramAccount())) {
+      const text = draft.value;
+      c.draft = "";
+      return openContactChat(contact, { channel: via, draft: text });
+    }
+    c.platform = via; save(); fillChannels();
   });
 
   $("#btn-back").addEventListener("click", () => history.back());
@@ -2759,23 +2930,29 @@ function attachmentHTML(m) {
     <span><b>${esc(att.name || attachmentLabel(att))}</b><br><small>${esc([formatSize(att.size), att.mime.split("/")[1]?.toUpperCase()].filter(Boolean).join(" · "))}</small></span></button>`;
 }
 
-// Loads image thumbnails that are not yet cached, without blocking the chat.
-function hydrateAttachments(c) {
-  document.querySelectorAll("[data-att-load]").forEach(async (el) => {
-    const m = c.messages.find((x) => x.id === el.dataset.attLoad);
-    if (!m) return;
-    el.removeAttribute("data-att-load");
-    try {
-      const { url } = await loadAttachment(c, m.attachment);
-      const box = $("#messages");
-      const nearBottom = box && box.scrollHeight - box.scrollTop - box.clientHeight < 200;
-      const img = Object.assign(document.createElement("img"), { src: url, alt: "Foto" });
-      img.onload = () => { if (nearBottom && box) box.scrollTop = box.scrollHeight; };
-      el.replaceWith(img);
-    } catch (error) {
-      el.textContent = error.message;
-    }
-  });
+// Loads photos only when they scroll into view, so long chats open fast and save mobile data.
+const lazyPhotos = new IntersectionObserver((entries) => entries.forEach((entry) => {
+  if (!entry.isIntersecting) return;
+  lazyPhotos.unobserve(entry.target);
+  loadPhoto(entry.target);
+}), { rootMargin: "400px" });
+function hydrateAttachments() {
+  lazyPhotos.disconnect();
+  document.querySelectorAll("[data-att-load]").forEach((el) => lazyPhotos.observe(el));
+}
+
+async function loadPhoto(el) {
+  const c = currentChat(), m = c?.messages.find((x) => x.id === el.dataset.attLoad);
+  if (!m) return;
+  el.removeAttribute("data-att-load");
+  try {
+    const { url } = await loadAttachment(c, m.attachment);
+    const box = $("#messages");
+    const nearBottom = box && box.scrollHeight - box.scrollTop - box.clientHeight < 200;
+    const img = Object.assign(document.createElement("img"), { src: url, alt: "Foto" });
+    img.onload = () => { if (nearBottom && box) box.scrollTop = box.scrollHeight; };
+    el.replaceWith(img);
+  } catch (error) { el.textContent = error.message; }
 }
 
 async function openAttachment(messageID) {
@@ -2845,13 +3022,13 @@ function fillMessages(forceBottom = false) {
       ${m.attachment ? attachmentHTML(m) : ""}
       ${m.text ? `<div class="txt">${linkify(m.text)}</div>` : ""}
       ${link ? `<a class="join-btn" href="${esc(entrance(link))}" target="_blank" rel="noopener">Anruf beitreten</a>` : ""}
-      <div class="when">${phone ? `<button data-drop="${esc(m.id)}" aria-label="Eintrag entfernen">${icon("close", "sm")}</button>` : ""}${m.text ? `<button data-say="${esc(m.id)}" aria-label="Vorlesen">${icon("speaker", "sm")}</button>` : ""}<span>${m.isOutgoing && m.via ? `an ${esc(PLATFORMS[m.via]?.name || "App")} übergeben · ` : ""}${clock(m.date)}</span></div>
+      <div class="when">${phone ? `<button data-drop="${esc(m.id)}" aria-label="Eintrag entfernen">${icon("close", "sm")}</button>` : ""}${m.text ? `<button data-say="${esc(m.id)}" aria-label="Vorlesen">${icon("speaker", "sm")}</button>` : ""}<span>${m.isOutgoing && m.via ? `an ${esc(PLATFORMS[m.via]?.name || "App")} · ` : ""}${clock(m.date)}</span></div>
     </div>`;
   }).join("") || (phone ? `<div class="hint-box"><b>So funktioniert dieser Chat</b>
       <p>Text schreiben und auf Senden tippen. OS öffnet ${esc(CHANNELS[c.platform]?.name || "die App")} mit dem fertigen Text, dort noch einmal „Senden“ tippen.</p>
       <p>Antworten kommen in ${esc(CHANNELS[c.platform]?.name || "der App")} an. Damit die KI darauf antworten kann: Nachricht dort kopieren und hier „Nachricht einsetzen“ tippen.</p></div>` : "");
   if (forceBottom || atBottom || !box.dataset.scrolled) { box.scrollTop = box.scrollHeight; box.dataset.scrolled = "1"; }
-  hydrateAttachments(c);
+  hydrateAttachments();
 }
 
 function fillSuggestions() {
@@ -2981,22 +3158,26 @@ function fillTasks() {
 
 // --- Accounts --------------------------------------------------------------
 
-const newAccount = (kind) => ({ id: uuid(), kind, name: { matrix: "Eigener Server", telegramBot: "Telegram-Bot" }[kind], serverURL: "", username: "", enabled: true, isNew: true });
+const newAccount = (kind) => ({ id: uuid(), kind, name: ACCOUNT_KINDS[kind], serverURL: "", username: "", enabled: true, isNew: true });
 
 function renderAccounts() {
   if (ui.editing) return renderAccountEditor();
   screen.innerHTML = `
     <div class="header"><div class="header-row"><button class="icon-btn" id="btn-more" aria-label="Zurück">${icon("back")}</button><div class="title-block"><h2>Messenger verbinden</h2></div><span class="icon-btn"></span></div></div>
     <div class="scroll form">
-      <div class="section-title">Schreiben über Ihr iPhone</div>
-      <div class="group">
-        <div class="field"><div class="dots">${Object.keys(CHANNELS).map(channelDot).join("")}</div><span class="ok">Bereit</span></div>
-      </div>
-      <div class="footer">WhatsApp, SMS, E-Mail, Telegram, Signal, Instagram und Messenger funktionieren ohne Anmeldung in OS. Die App muss auf dem iPhone installiert sein. Antworten kommen dort an.</div>
-      <div class="section-title">Empfangen und antworten direkt in OS</div>
+      <div class="section-title">Direkt in OS senden und empfangen</div>
       <div class="group" id="acc-list"></div>
-      <div class="footer"><b>Telegram-Bot:</b> kostenlos, in 5 Minuten fertig. Kunden schreiben dem Bot Ihrer Firma, Sie antworten hier.<br><br>
-        <b>Eigener Server:</b> bringt WhatsApp, Signal, Instagram und Messenger komplett in OS. Dafür brauchen Sie einen gemieteten Linux-Server und eine Internetadresse. Apple und WhatsApp erlauben keiner App, fremde Nachrichten direkt auf dem iPhone mitzulesen.</div>
+      <div class="section-title">Senden über die App auf dem iPhone</div>
+      <div class="group">
+        <div class="field"><div class="dots">${Object.keys(CHANNELS).filter((id) => id !== "telegram" || !telegramAccount()).map(channelDot).join("")}</div><span class="ok">Bereit</span></div>
+      </div>
+      <div class="footer">OS öffnet die App mit dem fertigen Text, dort tippen Sie auf „Senden“. Antworten kommen in der App an. Apple und WhatsApp erlauben keiner anderen App, das ohne Umweg zu tun.</div>
+      <div class="section-title">Für Fortgeschrittene</div>
+      <div class="group">
+        <button class="btn-row line" data-add="telegramBot">${icon("plus")}<span>Telegram-Bot für die Firma</span></button>
+        <button class="btn-row line" data-add="matrix">${icon("plus")}<span>Eigener Server (WhatsApp, Signal, Instagram)</span></button>
+      </div>
+      <div class="footer"><b>Bot:</b> eigenes Firmen-Konto, dem Kunden schreiben können.<br><b>Eigener Server:</b> bringt auch WhatsApp, Signal und Instagram direkt in OS. Dafür brauchen Sie einen gemieteten Linux-Server.</div>
     </div>`;
   const fill = () => {
     const list = state.accounts.filter((a) => a.kind !== "phone");
@@ -3004,13 +3185,12 @@ function renderAccounts() {
       <button class="btn-row plain" data-edit="${esc(a.id)}">
         <div>${esc(a.name)}</div>
         ${state.accountErrors[a.id] && a.enabled ? `<div class="err">${esc(state.accountErrors[a.id])}</div>`
-          : `<div class="${a.enabled ? "ok" : "muted"}">${a.enabled ? "Aktiv" : "Ausgeschaltet"}${a.kind === "telegramBot" && store.get(botNameKey(a.id), null) ? " · @" + esc(store.get(botNameKey(a.id), null)) : ""}</div>`}
+          : `<div class="${a.enabled ? "ok" : "muted"}">${a.enabled ? "Aktiv" : "Ausgeschaltet"}${a.kind === "telegramBot" && store.get(botNameKey(a.id), null) ? " · @" + esc(store.get(botNameKey(a.id), null)) : a.username && a.kind === "telegram" ? " · " + esc(a.username) : ""}</div>`}
       </button>`).join("")
-      + `<button class="btn-row line" data-add="telegramBot">${icon("plus")}<span>Telegram-Bot verbinden</span></button>
-         <button class="btn-row line" data-add="matrix">${icon("plus")}<span>Eigenen Server verbinden</span></button>`;
+      + (state.accounts.some((a) => a.kind === "telegram") ? "" : `<button class="btn-row line" data-add="telegram">${channelDot("telegram")}<span>Telegram verbinden</span><small>empfohlen</small></button>`);
   };
   $("#btn-more").addEventListener("click", () => { ui.tab = "settings"; render(); });
-  $("#acc-list").addEventListener("click", (e) => {
+  $(".scroll", screen).addEventListener("click", (e) => {
     const add = e.target.closest("[data-add]"), edit = e.target.closest("[data-edit]");
     if (add) ui.editing = newAccount(add.dataset.add);
     else if (edit) ui.editing = { ...state.accounts.find((a) => a.id === edit.dataset.edit), isNew: false };
@@ -3023,6 +3203,7 @@ function renderAccounts() {
 
 function renderAccountEditor() {
   const a = ui.editing;
+  if (a.kind === "telegram") return renderTelegramLogin();
   const link = !a.isNew && a.kind === "telegramBot" && botLink(a.id);
   const kindFields = {
     matrix: `
@@ -3144,6 +3325,136 @@ function renderAccountEditor() {
     refresh();
   });
   view.update = () => {};
+}
+
+// --- Telegram login: keys, phone number, code, password if there is one ---------
+
+const LOGIN_KEY = "telegramLogin"; // survives the switch to the Telegram app to read the code
+
+function renderTelegramLogin() {
+  const a = ui.editing;
+  const saved = state.accounts.some((x) => x.id === a.id);
+  const step = a.step || (saved && !state.accountErrors[a.id] ? "done" : store.get(secretKey(a.id), null)?.apiId ? "phone" : "keys");
+  const field = (id, label, attrs) => `<div class="field"><label for="${id}">${label}</label><input id="${id}" autocapitalize="off" autocorrect="off" spellcheck="false" ${attrs}></div>`;
+  const sentTo = { app: "Der Code steht in Ihrer Telegram-App im Chat „Telegram“.", sms: "Der Code kommt per SMS.", call: "Telegram ruft Sie an und sagt den Code.", email: "Der Code kommt per E-Mail." }[a.how] || "Telegram schickt Ihnen den Code.";
+  const steps = {
+    keys: { title: "Zugang holen", button: "Weiter", html: `
+      <div class="group"><ol class="how in-group">
+        <li><a href="https://my.telegram.org/apps" target="_blank" rel="noopener">my.telegram.org</a> öffnen, Ihre Handynummer mit <b>+49</b> eintippen und „Next“ tippen.</li>
+        <li>Der Code dafür kommt als Nachricht in Ihre Telegram-App. Eintippen und anmelden.</li>
+        <li>Bei „App title“ <b>OS</b> und bei „Short name“ <b>oshamburg</b> eintippen, unten „Create application“ tippen.</li>
+        <li>Die Werte <b>App api_id</b> und <b>App api_hash</b> hier einsetzen.</li></ol></div>
+      <div class="section-title">Ihre Werte</div>
+      <div class="group">${field("tg-id", "api_id", `inputmode="numeric" placeholder="z. B. 12345678"`)}${field("tg-hash", "api_hash", `placeholder="32 Zeichen"`)}</div>
+      <div class="footer">Das ist nur einmal nötig. Telegram verlangt für jedes eigene Programm diesen kostenlosen Zugang. Zeigt die Seite „ERROR“, hilft meist: VPN ausschalten und einen anderen Kurznamen nehmen.</div>` },
+    phone: { title: "Ihre Nummer", button: "Code anfordern", html: `
+      <div class="group">${field("tg-phone", "Handynummer", `type="tel" inputmode="tel" autocomplete="tel" placeholder="0171 1234567" value="${esc(a.phone || "")}"`)}</div>
+      <div class="footer">Die Nummer, mit der Sie Telegram benutzen.</div>` },
+    code: { title: "Code eintippen", button: "Anmelden", html: `
+      <div class="group">${field("tg-code", "Code", `inputmode="numeric" autocomplete="one-time-code" placeholder="12345"`)}</div>
+      <div class="footer">${sentTo} Nicht an andere weitergeben.</div>`, after: `<button type="button" class="sheet-btn center" id="tg-again">Andere Nummer oder neuer Code</button>` },
+    password: { title: "Passwort", button: "Anmelden", html: `
+      <div class="group">${field("tg-pass", "Passwort", `type="password" autocomplete="current-password"`)}</div>
+      <div class="footer">Ihr Konto ist zusätzlich geschützt. Gemeint ist das Passwort der „Zweistufigen Bestätigung“ in Telegram.</div>` },
+    done: { title: "Verbunden", html: `
+      <div class="group"><div class="field"><label>Konto</label><span class="spacer"></span><span class="ok">${esc(a.username || "Aktiv")}</span></div></div>
+      <div class="footer">Nachrichten kommen an, solange OS geöffnet ist. Mitteilungen auf dem Sperrbildschirm zeigt weiter die Telegram-App. Kanäle blendet OS aus.</div>
+      <div class="group gap"><button type="button" class="btn-row danger" id="tg-logout">Abmelden und aus OS entfernen</button></div>` },
+  };
+  const now = steps[step];
+  screen.innerHTML = `
+    <div class="header"><div class="header-row">
+      <button class="icon-btn" id="btn-cancel" aria-label="Zurück">${icon("back")}</button>
+      <div class="title-block"><h2>Telegram</h2></div><span class="icon-btn"></span></div></div>
+    <form class="scroll form" id="tg-form" novalidate>
+      ${step === "done" ? "" : `<div class="ob-dots">${["keys", "phone", "code"].map((s) => `<span class="${s === step || (s === "code" && step === "password") ? "on" : ""}"></span>`).join("")}</div>`}
+      <div class="section-title">${now.title}</div>
+      ${now.html}
+      ${now.button ? `<div class="pad"><button class="primary" id="tg-next">${now.button}</button>${now.after || ""}</div>` : ""}
+      ${step === "phone" ? `<div class="footer">Ihre Anmeldung bleibt nur auf diesem iPhone. In Telegram steht OS unter Einstellungen, Geräte; dort können Sie es jederzeit abmelden. Normales Schreiben ist erlaubt, Massennachrichten führen bei Telegram zur Sperre.</div>` : ""}
+    </form>`;
+  view.update = () => {};
+  const go = (changes) => { Object.assign(a, changes); renderTelegramLogin(); };
+  const value = (id) => $(id).value.trim();
+  const remember = () => store.set(LOGIN_KEY, { at: Date.now(), account: { ...a } });
+  const finish = async (tg) => {
+    const me = await tg.me();
+    if (!me) throw new Error("Die Anmeldung hat nicht geklappt. Bitte noch einmal versuchen.");
+    const account = { id: a.id, kind: "telegram", name: "Telegram", username: me.name, serverURL: "", enabled: true };
+    const i = state.accounts.findIndex((x) => x.id === a.id);
+    if (i >= 0) state.accounts[i] = account; else state.accounts.push(account);
+    store.set(LOGIN_KEY, null);
+    delete state.accountErrors[a.id];
+    resetConnection(a.id);
+    save();
+    ui.editing = null;
+    ui.tab = "inbox";
+    render();
+    toast("Verbunden. Ihre Telegram-Chats werden geladen …");
+    await refresh();
+    await refresh(); // the first call may have joined an update that started before the login
+  };
+  const act = {
+    async keys() {
+      const apiId = Number(value("#tg-id").replace(/\D/g, "")), apiHash = (value("#tg-hash").match(/[0-9a-f]{32}/i) || [""])[0].toLowerCase();
+      if (!apiId) throw new Error("Bitte die api_id einsetzen. Das ist eine Zahl.");
+      if (!apiHash) throw new Error("Die api_hash hat 32 Zeichen. Bitte vollständig kopieren.");
+      await closeTelegram(a.id);
+      store.set(secretKey(a.id), { apiId, apiHash });
+      go({ step: "phone" });
+    },
+    async phone() {
+      const phone = normalizePhone(value("#tg-phone"));
+      if (!phone) throw new Error("Bitte die Handynummer mit Vorwahl eintippen.");
+      a.phone = phone;
+      const tg = await telegramClient(a);
+      const sent = await tg.sendCode(phone).catch((error) => { if (error.code === "API_ID_INVALID") { closeTelegram(a.id); store.set(secretKey(a.id), null); go({ step: "keys" }); } throw error; });
+      if (sent.done) return finish(tg);
+      go({ step: "code", hash: sent.hash, how: sent.how });
+      remember();
+    },
+    async code() {
+      const code = value("#tg-code").replace(/\D/g, "");
+      if (!code) throw new Error("Bitte den Code eintippen.");
+      const tg = await telegramClient(a);
+      if (await tg.signIn(a.phone, a.hash, code)) return finish(tg);
+      go({ step: "password" });
+      remember();
+    },
+    async password() {
+      const tg = await telegramClient(a);
+      await tg.password($("#tg-pass").value);
+      await finish(tg);
+    },
+  };
+  $("#tg-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const button = $("#tg-next");
+    if (!button || button.disabled) return;
+    button.disabled = true;
+    button.textContent = "Einen Moment …";
+    try { await act[step](); } catch (error) { toast(error.message); }
+    if (button.isConnected) { button.disabled = false; button.textContent = now.button; }
+  });
+  $("#btn-cancel").addEventListener("click", () => {
+    store.set(LOGIN_KEY, null);
+    if (!saved) closeTelegram(a.id);
+    ui.editing = null;
+    renderAccounts();
+  });
+  $("#tg-again")?.addEventListener("click", () => { store.set(LOGIN_KEY, null); go({ step: "phone" }); });
+  $("#tg-logout")?.addEventListener("click", () => {
+    if (!confirm("Telegram aus OS entfernen? In Telegram bleibt alles erhalten.")) return;
+    closeTelegram(a.id, true);
+    state.accounts = state.accounts.filter((x) => x.id !== a.id);
+    state.conversations = state.conversations.filter((c) => c.accountID !== a.id);
+    store.set(secretKey(a.id), null);
+    resetConnection(a.id);
+    save();
+    ui.editing = null;
+    renderAccounts();
+  });
+  $(step === "done" ? "#btn-cancel" : "#tg-form input")?.focus?.();
 }
 
 // --- Settings --------------------------------------------------------------
@@ -3318,7 +3629,11 @@ function startPolling() {
   pollTimer = setInterval(refresh, 20000);
 }
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") startPolling(); else { clearInterval(pollTimer); save(); }
+  if (document.visibilityState === "visible") startPolling(); else {
+    clearInterval(pollTimer);
+    save();
+    for (const { connector } of connectors.values()) connector.sleep?.();
+  }
 });
 
 // The iPhone keyboard covers the page instead of shrinking it: follow the visible area.
@@ -3412,7 +3727,9 @@ sortConversations();
 save();
 render();
 startPolling();
+const login = store.get(LOGIN_KEY, null);
 if (store.get("onboarded", 0) !== INTRO_VERSION) showOnboarding();
+else if (login && Date.now() - login.at < 10 * 60000) { ui.tab = "accounts"; ui.editing = login.account; render(); }
 else {
   // iOS unloads the app while WhatsApp or Claude is in front: return to the chat that was open.
   const last = store.get("lastChat", null);

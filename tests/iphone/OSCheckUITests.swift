@@ -113,7 +113,7 @@ final class OSCheckUITests: XCTestCase {
         app.activate()
         sleep(2)
         shot(name + "-6-zurueck")
-        XCTAssertTrue(app.webViews.staticTexts.matching(NSPredicate(format: "label CONTAINS 'an SMS übergeben'")).firstMatch.waitForExistence(timeout: 15), "Chat nach der Rückkehr nicht da")
+        XCTAssertTrue(app.webViews.staticTexts.matching(NSPredicate(format: "label CONTAINS 'an SMS'")).firstMatch.waitForExistence(timeout: 15), "Chat nach der Rückkehr nicht da")
         // Speech recognition freezes the simulator in Safari; from the home screen OS uses the keyboard instead.
         if app == webApp {
             tap(app, "Diktieren")

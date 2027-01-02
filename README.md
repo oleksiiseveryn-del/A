@@ -17,6 +17,7 @@ Safari und die App am Home-Bildschirm haben getrennte Speicher. Bereits angelegt
 
 | Bereich | Funktion |
 |---|---|
+| **Telegram direkt** | Ihr eigenes Telegram-Konto in OS: alle Chats live, sofort senden und empfangen, Fotos und Dokumente, ohne zweite App |
 | **Nachrichten** | Kontakt wählen, Text schreiben, Weg wählen: WhatsApp, SMS, Telegram, Signal, E-Mail, Instagram, Messenger. OS öffnet die App mit dem fertigen Text, dort noch einmal „Senden“ tippen. Bei Signal, Instagram und Messenger wird der Text kopiert und dort eingesetzt. |
 | **Fotos und Dokumente** | Über das Teilen-Menü des iPhones an jeden Messenger |
 | **KI** | Drei Antwortvorschläge, Text verbessern, Aufgaben und Termine erkennen, Gesprächsprotokoll, Foto prüfen, Tagesbriefing. Läuft über Ihr Claude-Abo, ohne Schlüssel |
@@ -32,12 +33,17 @@ Apple erlaubt keiner App, Nachrichten aus WhatsApp, Signal, iMessage oder Instag
 Kunden kommen deshalb in der jeweiligen App an. Für die KI: Nachricht dort kopieren und in OS auf
 **Nachricht einsetzen** tippen.
 
-Direkt in OS empfangen Sie Nachrichten auf zwei Wegen:
+Direkt in OS senden und empfangen Sie auf drei Wegen:
 
-- **Telegram-Bot** (kostenlos): *Mehr → Messenger verbinden → Telegram-Bot verbinden*. Der Bot ist ein eigenes
-  Firmen-Konto, der Kunde muss zuerst schreiben. Telegram hebt Nachrichten 24 Stunden auf, OS also mindestens
-  einmal am Tag öffnen und den Bot nur auf einem Gerät verbinden.
-- **Eigener Server** mit Matrix und Bridges: bringt WhatsApp, Signal, Instagram und Messenger komplett in OS.
+- **Telegram-Konto** (kostenlos, empfohlen): *Mehr → Messenger verbinden → Telegram verbinden*. Einmalig auf
+  <https://my.telegram.org/apps> einen Zugang anlegen (App title `OS`, Short name `oshamburg`), `api_id` und `api_hash`
+  in OS einsetzen, dann mit Handynummer und Code anmelden. Die Anmeldung bleibt auf dem iPhone, OS steht in Telegram unter
+  *Einstellungen → Geräte*. Nachrichten kommen an, solange OS geöffnet ist; Mitteilungen zeigt weiter die Telegram-App.
+  Kanäle blendet OS aus.
+- **Telegram-Bot** (kostenlos): ein eigenes Firmen-Konto, der Kunde muss zuerst schreiben. Telegram hebt Nachrichten
+  24 Stunden auf, den Bot nur auf einem Gerät verbinden.
+- **Eigener Server** mit Matrix und Bridges: bringt WhatsApp, Signal, Instagram und Messenger komplett in OS. Die Kopplung
+  ist von WhatsApp nicht offiziell vorgesehen, im Extremfall kann WhatsApp die Nummer sperren.
 
 Am Home-Bildschirm gibt es in Web-Apps keine Spracherkennung von Apple. Zum Diktieren dient dort das Mikrofon der
 iPhone-Tastatur.
@@ -59,6 +65,8 @@ die Nutzung erlauben. Mit einem Anthropic-Entwicklerkonto (kostet extra) erschei
 
 ## Prüfung
 
+Die Telegram-Verbindung liegt in `telegram/` (Bibliothek [mtcute](https://github.com/mtcute/mtcute), MIT) und wird mit
+`cd telegram && npm ci && npm test && npm run build` geprüft und nach `web/telegram.js` gebaut.
 `node tests/web.test.js` spielt alle Abläufe durch. Vor jeder Veröffentlichung läuft das in Apples
 Browser-Technik (WebKit), zusätzlich in Safari auf einem iPhone-Simulator. Neue Versionen (Nummer in `web/app.js` und
 `web/version.json`, Cache-Name in `web/sw.js`) sind nach wenigen Minuten online, OS zeigt dann einen Hinweis.
@@ -139,6 +147,7 @@ brew install xcodegen && xcodegen generate && open UniMessenger.xcodeproj
 ```
 project.yml                      XcodeGen-Projektdefinition (iOS 17, SwiftUI)
 web/                             die App OS (Web-App für Safari und Home-Bildschirm)
+telegram/                        Verbindung zum eigenen Telegram-Konto, gebaut nach web/telegram.js
 tests/                           Prüfung der Web-App: WebKit und echter iPhone-Simulator
 artifact/                        KI-Assistent auf claude.ai (läuft über das Claude-Abo)
 .github/workflows/               Cloud-Build der iOS-App (+ TestFlight) und Veröffentlichung der Web-App
